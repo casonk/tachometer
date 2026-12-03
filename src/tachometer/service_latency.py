@@ -27,6 +27,7 @@ import contextlib
 import dataclasses
 import http.client
 import json
+import secrets
 import socket
 import statistics
 import subprocess
@@ -42,8 +43,10 @@ except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib  # type: ignore[no-redef]
 
 HISTORY_NAME = "service-latency.jsonl"
+MUTATION_HISTORY_NAME = "mutation-latency.jsonl"
 STATE_NAME = "service-latency-state.json"
 CONFIG_NAME = "service-latency.local.toml"
+NONCE_TOKEN = "${TACHOMETER_NONCE}"
 RATE_MAX_BYTES = 4096
 RATE_TIMEOUT_S = 2.0
 DEFAULTS: dict[str, Any] = {
@@ -68,6 +71,21 @@ class Service:
     update_rate_path: str = ""  # where the service reports how fresh its pages are, optional
 
 
+@dataclass(frozen=True)
+class Mutation:
+    """A synthetic, repeatable mutation whose new state can be observed by nonce."""
+
+    name: str
+    service: Service
+    method: str
+    path: str
+    body: str
+    verify_path: str
+    verify_contains: str
+    expected_status: tuple[int, ...] = (200,)
+    headers: dict[str, str] = field(default_factory=dict)
+
+
 # --------------------------------------------------------------------------- config
 
 
@@ -77,6 +95,10 @@ def history_path(root: Path) -> Path:
 
 def state_path(root: Path) -> Path:
     return root / ".tachometer" / STATE_NAME
+
+
+def mutation_history_path(root: Path) -> Path:
+    return root / ".tachometer" / MUTATION_HISTORY_NAME
 
 
 def _number(value: Any, default: float, *, minimum: float = 0.0) -> float:
@@ -139,8 +161,60 @@ def load_config(path: Path) -> dict[str, Any]:
     for name, path in rates.items():
         if name in services:
             services[name] = dataclasses.replace(services[name], update_rate_path=_path(path))
+    mutations: list[Mutation] = []
+    mutation_errors: list[str] = []
+    for raw in data.get("mutations", []):
+        name = str(raw.get("name", "")).strip()
+        service_name = str(raw.get("service", "")).strip()
+        method = str(raw.get("method", "")).upper()
+        path_value = _path(raw.get("path"))
+        body = str(raw.get("body", ""))
+        verify_path = _path(raw.get("verify_path"))
+        verify_contains = str(raw.get("verify_contains", ""))
+        expected = raw.get("expected_status", [200])
+        reason = ""
+        if not name:
+            reason = "name is required"
+        elif not raw.get("safe"):
+            reason = "safe = true is required"
+        elif service_name not in services:
+            reason = f"unknown service {service_name!r}"
+        elif method not in {"POST", "PUT", "PATCH", "DELETE"}:
+            reason = "method must be POST, PUT, PATCH, or DELETE"
+        elif not path_value or not verify_path:
+            reason = "absolute path and verify_path are required"
+        elif NONCE_TOKEN not in body or NONCE_TOKEN not in verify_contains:
+            reason = f"body and verify_contains must contain {NONCE_TOKEN}"
+        elif (
+            not isinstance(expected, list)
+            or not expected
+            or not all(isinstance(status, int) and 100 <= status <= 599 for status in expected)
+        ):
+            reason = "expected_status must be a non-empty list of HTTP status integers"
+        if reason:
+            mutation_errors.append(f"{name or '<unnamed>'}: {reason}")
+            continue
+        mutations.append(
+            Mutation(
+                name=name,
+                service=services[service_name],
+                method=method,
+                path=path_value,
+                body=body,
+                verify_path=verify_path,
+                verify_contains=verify_contains,
+                expected_status=tuple(expected),
+                headers={str(k): str(v) for k, v in dict(raw.get("headers", {})).items()},
+            )
+        )
     notify = data.get("notify") if isinstance(data.get("notify"), dict) else {}
-    return {"settings": settings, "services": list(services.values()), "notify": notify}
+    return {
+        "settings": settings,
+        "services": list(services.values()),
+        "mutations": mutations,
+        "mutation_errors": mutation_errors,
+        "notify": notify,
+    }
 
 
 def services_from_registry(services_toml: Path) -> list[Service]:
@@ -170,6 +244,80 @@ class Sample:
     reply_ms: float | None
     status: int | None
     error: str = ""
+
+
+@dataclass
+class MutationSample:
+    response_ms: float | None
+    visible_ms: float | None
+    status: int | None
+    error: str = ""
+
+
+def probe_mutation_once(
+    mutation: Mutation,
+    timeout: float,
+    *,
+    clock=time.perf_counter,
+    sleep=time.sleep,
+    nonce: str | None = None,
+) -> MutationSample:
+    """Dispatch one synthetic mutation and wait until its unique state is observable."""
+    nonce = nonce or secrets.token_hex(12)
+    path = mutation.path.replace(NONCE_TOKEN, nonce)
+    body = mutation.body.replace(NONCE_TOKEN, nonce).encode("utf-8")
+    verify_path = mutation.verify_path.replace(NONCE_TOKEN, nonce)
+    expected = mutation.verify_contains.replace(NONCE_TOKEN, nonce).encode("utf-8")
+    service = mutation.service
+    headers = {
+        "User-Agent": "tachometer-mutation-latency",
+        "Content-Type": "application/json",
+        **service.headers,
+        **mutation.headers,
+    }
+    started = clock()
+    deadline = started + timeout
+    conn = http.client.HTTPConnection(service.host, service.port, timeout=timeout)
+    try:
+        conn.request(mutation.method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        response.read(RATE_MAX_BYTES + 1)
+        response_ms = (clock() - started) * 1000
+        if response.status not in mutation.expected_status:
+            return MutationSample(
+                response_ms,
+                None,
+                response.status,
+                f"mutation: unexpected HTTP {response.status}",
+            )
+    except (OSError, http.client.HTTPException) as exc:
+        return MutationSample(None, None, None, f"mutation: {exc.__class__.__name__}: {exc}"[:200])
+    finally:
+        conn.close()
+
+    last_error = "verification timed out"
+    while clock() < deadline:
+        remaining = max(0.01, deadline - clock())
+        verify = http.client.HTTPConnection(
+            service.host, service.port, timeout=min(timeout, remaining)
+        )
+        try:
+            verify.request(
+                "GET",
+                verify_path,
+                headers={"User-Agent": "tachometer-mutation-latency", **service.headers},
+            )
+            observed = verify.getresponse()
+            observed_body = observed.read(RATE_MAX_BYTES + 1)
+            if observed.status == 200 and expected in observed_body:
+                return MutationSample(response_ms, (clock() - started) * 1000, response.status)
+            last_error = f"verification: HTTP {observed.status} or nonce not visible"
+        except (OSError, http.client.HTTPException) as exc:
+            last_error = f"verification: {exc.__class__.__name__}: {exc}"[:200]
+        finally:
+            verify.close()
+        sleep(0.05)
+    return MutationSample(response_ms, None, response.status, last_error)
 
 
 def probe_once(service: Service, timeout: float, clock=time.perf_counter) -> Sample:
@@ -224,6 +372,31 @@ def summarize(
         "reply_p95_ms": round(_percentile(replies, 0.95), 2) if replies else None,
         "reply_max_ms": round(max(replies), 2) if replies else None,
         "unit_age_s": unit_age_s,
+        "error": errors[0] if errors else "",
+    }
+
+
+def summarize_mutation(
+    mutation: Mutation, samples: list[MutationSample], *, now: float
+) -> dict[str, Any]:
+    responses = [sample.response_ms for sample in samples if sample.response_ms is not None]
+    visible = [sample.visible_ms for sample in samples if sample.visible_ms is not None]
+    failures = [sample for sample in samples if sample.visible_ms is None]
+    errors = sorted({sample.error for sample in failures if sample.error})
+    return {
+        "ts": now,
+        "name": mutation.name,
+        "service": mutation.service.name,
+        "method": mutation.method,
+        "path": mutation.path,
+        "samples": len(samples),
+        "failed": len(failures),
+        "ok": not failures,
+        "response_p50_ms": round(statistics.median(responses), 2) if responses else None,
+        "response_p95_ms": round(_percentile(responses, 0.95), 2) if responses else None,
+        "visible_p50_ms": round(statistics.median(visible), 2) if visible else None,
+        "visible_p95_ms": round(_percentile(visible, 0.95), 2) if visible else None,
+        "visible_max_ms": round(max(visible), 2) if visible else None,
         "error": errors[0] if errors else "",
     }
 
@@ -422,6 +595,36 @@ def run_probe(
     append_history(history_path(root), records, keep_days=settings["keep_days"], now=now)
     events = update_alert_state(state_path(root), verdicts) if alerts else []
     return {"records": records, "events": events}
+
+
+def run_mutation(
+    root: Path,
+    mutation: Mutation,
+    settings: dict[str, Any],
+    *,
+    now: float | None = None,
+    probe=probe_mutation_once,
+) -> dict[str, Any]:
+    """Benchmark one explicitly safe synthetic mutation and append its visible-state latency."""
+    now = time.time() if now is None else now
+    samples = [probe(mutation, settings["timeout_seconds"]) for _ in range(settings["samples"])]
+    record = summarize_mutation(mutation, samples, now=now)
+    append_history(mutation_history_path(root), [record], keep_days=settings["keep_days"], now=now)
+    return record
+
+
+def mutation_summary_line(record: dict[str, Any]) -> str:
+    visible = record.get("visible_p50_ms")
+    p95 = record.get("visible_p95_ms")
+    if visible is None:
+        return (
+            f"mutation-latency: {record['name']}; FAILED {record['failed']}/{record['samples']}; "
+            f"{record.get('error') or 'new state was not observed'}"
+        )
+    return (
+        f"mutation-latency: {record['name']}; visible p50 {visible:.0f} ms; "
+        f"p95 {p95:.0f} ms; {record['failed']}/{record['samples']} failed"
+    )
 
 
 def measure_startup(

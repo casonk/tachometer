@@ -34,6 +34,23 @@ unit = "example-web.service"
 # Optional extra request headers, such as a Host header for a virtual host.
 # headers = { Host = "example.home.internal" }
 
+# Mutation benchmarks are opt-in and named explicitly on the command line. They must target an
+# isolated synthetic endpoint: never owner data, an external side effect, or an irreversible action.
+# Tachometer substitutes a fresh nonce into the request and waits until that exact nonce is visible,
+# measuring request dispatch through canonical-state visibility instead of HTTP response time alone.
+# Run with: tachometer service-latency mutation --mutation example-save --manifest <profile.toml>
+# [[mutations]]
+# name = "example-save"
+# service = "example-web"
+# method = "POST"
+# path = "/api/benchmark/save"
+# safe = true
+# body = '{"nonce":"${TACHOMETER_NONCE}"}'
+# headers = { Content-Type = "application/json" }
+# expected_status = [202]
+# verify_path = "/api/benchmark/state"
+# verify_contains = '${TACHOMETER_NONCE}'
+
 # Services whose systemd unit is not "<name>.service" (found with: ss -ltnp, then the pid's cgroup).
 # Used for unit_age_s and startup timing; user and system units are both looked up.
 # [units]

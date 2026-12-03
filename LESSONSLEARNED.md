@@ -14,6 +14,10 @@ should change how future sessions work in this repo.
 
 ## Lessons
 
+- Benchmark a web mutation through canonical-state visibility, not only its HTTP reply. Give every sample a unique
+  nonce and require the verifier to observe that nonce, or a pre-existing state can satisfy the wait and hide the
+  latency users actually experience. Repeated probes must use isolated synthetic state and explicit safe opt-in.
+
 - Dashboard log files that are overwritten at the start of a background run
   need rotation before opening the new log. Keep the active log stable for UI
   tailing, keep a small number of loose archives for quick inspection, and
