@@ -15,9 +15,24 @@ from tachometer.cli import main
 
 class _Handler(BaseHTTPRequestHandler):
     status = 302
+    nonce = ""
 
     def do_GET(self):  # noqa: N802
+        if self.path == "/verify":
+            body = json.dumps({"nonce": type(self).nonce}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(type(self).status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        type(self).nonce = json.loads(self.rfile.read(length))["nonce"]
+        self.send_response(202)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -77,6 +92,43 @@ def test_summary_has_percentiles():
         100.0,
     )
     assert record["ok"] and record["unit_age_s"] == 12.0
+
+
+def _mutation(httpd, **kwargs):
+    return sl.Mutation(
+        name="synthetic-save",
+        service=_service(httpd),
+        method="POST",
+        path="/mutate",
+        body='{"nonce":"${TACHOMETER_NONCE}"}',
+        verify_path="/verify",
+        verify_contains='"nonce": "${TACHOMETER_NONCE}"',
+        expected_status=(202,),
+        **kwargs,
+    )
+
+
+def test_mutation_probe_waits_for_its_own_nonce(server):
+    httpd, _ = server
+    sample = sl.probe_mutation_once(_mutation(httpd), 2, nonce="new-state")
+    assert sample.status == 202
+    assert sample.response_ms is not None and sample.visible_ms is not None
+    assert sample.visible_ms >= sample.response_ms
+
+
+def test_mutation_summary_records_response_and_visible_percentiles(server):
+    httpd, _ = server
+    mutation = _mutation(httpd)
+    samples = [
+        sl.MutationSample(10.0, 30.0, 202),
+        sl.MutationSample(20.0, 50.0, 202),
+        sl.MutationSample(15.0, None, 202, "verification timed out"),
+    ]
+    record = sl.summarize_mutation(mutation, samples, now=5.0)
+    assert record["response_p50_ms"] == 15.0
+    assert record["visible_p50_ms"] == 40.0
+    assert record["visible_p95_ms"] == 50.0
+    assert not record["ok"] and record["failed"] == 1
 
 
 def _hist(name, replies, ok=True):
@@ -216,6 +268,25 @@ def test_config_loads_registry_and_overrides_and_ignores_junk(tmp_path):
     )
 
 
+def test_config_only_accepts_explicit_safe_nonce_verified_mutations(tmp_path):
+    cfg = tmp_path / sl.CONFIG_NAME
+    cfg.write_text(
+        '[[services]]\nname = "site"\nport = 8001\n'
+        '[[mutations]]\nname = "save"\nservice = "site"\nmethod = "POST"\n'
+        'path = "/benchmark/save"\nsafe = true\n'
+        'body = \'{"nonce":"${TACHOMETER_NONCE}"}\'\n'
+        'verify_path = "/benchmark/state"\n'
+        'verify_contains = "${TACHOMETER_NONCE}"\nexpected_status = [202]\n'
+        '[[mutations]]\nname = "real-delete"\nservice = "site"\nmethod = "DELETE"\n'
+        'path = "/items/1"\nbody = "${TACHOMETER_NONCE}"\n'
+        'verify_path = "/items/1"\nverify_contains = "${TACHOMETER_NONCE}"\n'
+    )
+    config = sl.load_config(cfg)
+    assert [mutation.name for mutation in config["mutations"]] == ["save"]
+    assert config["mutations"][0].expected_status == (202,)
+    assert config["mutation_errors"] == ["real-delete: safe = true is required"]
+
+
 def test_alert_entries_are_shaped_for_the_notifier():
     entries = sl.alert_messages(
         [("a", "open", "reply 900 ms vs 100 ms baseline")], [{"name": "a", "reply_p50_ms": 900.0}]
@@ -264,6 +335,35 @@ def test_cli_probe_and_startup(tmp_path, server, capsys):
     assert json.loads(capsys.readouterr().out)["ready"] is True
     with pytest.raises(SystemExit):
         main(["service-latency", "startup", "--manifest", str(manifest), "--service", "nope"])
+
+
+def test_cli_benchmarks_a_named_safe_mutation(tmp_path, server, capsys):
+    httpd, _ = server
+    manifest = _manifest(tmp_path)
+    (manifest.parent / sl.CONFIG_NAME).write_text(
+        f'samples = 2\n[[services]]\nname = "site"\nport = {httpd.server_address[1]}\n'
+        '[[mutations]]\nname = "synthetic-save"\nservice = "site"\nmethod = "POST"\n'
+        'path = "/mutate"\nsafe = true\n'
+        'body = \'{"nonce":"${TACHOMETER_NONCE}"}\'\n'
+        'verify_path = "/verify"\nverify_contains = \'"nonce": "${TACHOMETER_NONCE}"\'\n'
+        "expected_status = [202]\n"
+    )
+    assert (
+        main(
+            [
+                "service-latency",
+                "mutation",
+                "--manifest",
+                str(manifest),
+                "--mutation",
+                "synthetic-save",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().out.startswith("mutation-latency: synthetic-save; visible p50")
+    record = json.loads(sl.mutation_history_path(tmp_path).read_text())
+    assert record["ok"] and record["samples"] == 2
 
 
 def test_exclude_drops_registry_entries(tmp_path):

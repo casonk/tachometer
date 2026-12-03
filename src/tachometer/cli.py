@@ -136,6 +136,24 @@ def _service_latency(args: argparse.Namespace) -> int:
         result = sl.measure_startup(wanted[0], timeout=args.timeout)
         print(json.dumps(result, indent=2))
         return 0 if result["ready"] else 1
+    if args.action == "mutation":
+        if config["mutation_errors"]:
+            raise SystemExit(
+                "service-latency: invalid [[mutations]] entry: "
+                + "; ".join(config["mutation_errors"])
+            )
+        wanted = [m for m in config["mutations"] if m.name == args.mutation]
+        if not wanted:
+            raise SystemExit(
+                f"service-latency: no safe mutation named {args.mutation!r} in {sl.CONFIG_NAME}"
+            )
+        record = sl.run_mutation(manifest.repo_root, wanted[0], config["settings"])
+        print(
+            json.dumps(record, indent=2, sort_keys=True)
+            if args.json
+            else sl.mutation_summary_line(record)
+        )
+        return 0 if record["ok"] else 1
     if not config["services"]:
         raise SystemExit(f"service-latency: no services configured; see {sl.CONFIG_NAME}.example")
     result = sl.run_probe(manifest.repo_root, config)
@@ -307,10 +325,13 @@ def build_parser() -> argparse.ArgumentParser:
         "service-latency",
         help="Probe per-service listen/ready/reply latency and alert on regressions",
     )
-    latency_parser.add_argument("action", choices=["probe", "startup"])
+    latency_parser.add_argument("action", choices=["probe", "startup", "mutation"])
     latency_parser.add_argument("--manifest", required=True)
     latency_parser.add_argument(
         "--service", help="startup: the service to time (run right after a restart)"
+    )
+    latency_parser.add_argument(
+        "--mutation", help="mutation: the explicitly safe synthetic mutation to benchmark"
     )
     latency_parser.add_argument(
         "--timeout", type=float, default=120.0, help="startup: give up after this many seconds"

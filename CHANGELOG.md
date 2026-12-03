@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Add opt-in synthetic mutation benchmarks to `service-latency`: each sample carries a unique nonce and measures both
+  HTTP response and the time until that new canonical state is observable. Results are retained locally in
+  `.tachometer/mutation-latency.jsonl`; unsafe, irreversible, or owner-data benchmarks are rejected by contract.
 - The Service latency page has an **Update rate** column: each probe reads every service's own report of how old its pages can be from the path in the new `[update_rate]` config table; the dashboard reports its own at `/api/update-rate`.
 - The dashboard re-parses a repo profile only when its file changes (mtime and size) instead of on every page load: `gather_repo_data` went from ~134 ms to ~15 ms, which was most of the dashboard's ~108 ms reply time.
 

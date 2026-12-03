@@ -283,6 +283,7 @@ that is slow. It is standard library only and runs on Linux, macOS and Windows.
 cp config/tachometer/service-latency.toml.example config/tachometer/service-latency.local.toml  # then edit
 tachometer service-latency probe --manifest config/tachometer/profile.toml
 tachometer service-latency startup --service pin-gate --manifest config/tachometer/profile.toml
+tachometer service-latency mutation --mutation example-save --manifest config/tachometer/profile.toml
 ```
 
 - `probe` makes `samples` TCP connects and HTTP GETs per service on loopback, with no credentials (a gated site's
@@ -294,6 +295,11 @@ tachometer service-latency startup --service pin-gate --manifest config/tachomet
   exposes it (`systemctl show` on Linux), so it reports the time to listening and to ready. Start it as the restart
   begins (`sudo systemctl restart X & tachometer service-latency startup --service X ...`). A service that is already
   up when it starts reports `already_ready` and an upper bound, never its uptime as a start-up time.
+- `mutation` benchmarks one named `[[mutations]]` entry. It records response p50/p95 and end-to-end visible-state
+  p50/p95/max in `.tachometer/mutation-latency.jsonl`. Each sample substitutes a fresh
+  `${TACHOMETER_NONCE}` into the request and verifier, so stale state cannot satisfy the wait. Entries are accepted
+  only with `safe = true`, an isolated verification path, and the nonce in both `body` and `verify_contains`.
+  Configure only synthetic, repeatable endpoints: never owner data, irreversible actions, or external side effects.
 - `probe` prints one summary line (`--json` for the records).
 - Alerts compare the median reply with the median of the last `baseline_runs` healthy runs: more than `factor` times
   slower and at least `min_delta_ms` slower, or failing `consecutive` runs in a row. One alert fires when a service
