@@ -939,6 +939,38 @@ def _temperature_limit_card(rows: list[dict[str, Any]], range_key: str = "24h") 
     )
 
 
+DMI_DIR = Path("/sys/class/dmi/id")
+
+
+def firmware(dmi: Path | None = None) -> dict[str, str]:
+    """Board name and BIOS version and date, readable without root; absent values are left out."""
+    dmi = DMI_DIR if dmi is None else dmi
+    found = {}
+    for key in ("board_name", "bios_version", "bios_date"):
+        try:
+            value = (dmi / key).read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if value:
+            found[key] = value
+    # DMI writes dates as month/day/year.
+    match = re.fullmatch(r"(\d\d)/(\d\d)/(\d{4})", found.get("bios_date", ""))
+    if match:
+        month, day, year = match.groups()
+        found["bios_date"] = f"{year}-{month}-{day}"
+    return found
+
+
+def _firmware_line(found: dict[str, str]) -> str:
+    parts = [found["board_name"]] if "board_name" in found else []
+    if "bios_version" in found:
+        date = f" ({found['bios_date']})" if "bios_date" in found else ""
+        parts.append(f"BIOS {found['bios_version']}{date}")
+    if not parts:
+        return ""
+    return '<div class="sub">' + " &middot; ".join(map(html.escape, parts)) + "</div>\n"
+
+
 def build_payload(
     tachometer_root: Path, range_key: str = "24h", *, now: float | None = None
 ) -> dict:
@@ -968,6 +1000,7 @@ def build_payload(
         "temperature_limits": temperature_limits(tachometer_root),
         "status": latest_status(all_samples, now=now),
         "samples": points,
+        "firmware": firmware(),
     }
 
 
@@ -1038,7 +1071,7 @@ summary{cursor:pointer;color:var(--ink2);font-size:.8rem}
 <h1>Thermal history</h1>
 <div class="sub"><a href="/">&larr; Dashboard</a> &middot; __AGE__ &middot;
  <a href="/api/thermal?range=__RANGE__">JSON</a></div>
-__MESSAGE__<div class="chips">__CHIPS__</div>
+__FIRMWARE____MESSAGE__<div class="chips">__CHIPS__</div>
 <div class="filters" role="navigation" aria-label="Time range">__FILTERS__</div>
 <div class="card"><h2>Temperature</h2>
  <div class="sub" style="margin:0">Degrees Celsius, __TEMP_NOTE__</div>
@@ -1429,6 +1462,7 @@ def render_page(
     return (
         _PAGE.replace("__CHIPS__", "".join(chips))
         .replace("__FILTERS__", filters)
+        .replace("__FIRMWARE__", _firmware_line(payload["firmware"]))
         .replace("__AGE__", _fmt_age(status["age_seconds"]))
         .replace("__RANGE__", payload["range"])
         .replace("__COUNT__", str(len(payload["samples"])))

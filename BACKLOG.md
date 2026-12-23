@@ -36,19 +36,7 @@ All originally-planned items are now implemented.
   of earlier pull requests, until Support garbage-collects them. The request
   is filed once for the whole portfolio from traction-control's backlog; mark
   this done when an old hash returns 404 here. Never push an old clone's
-  history back.
-
-- [ ] [manual:2026-10-18] **PCIe link rev limiters.** Add a row per NVMe drive and GPU
-  to the `/thermal` Rev limiters table with the current link speed and width
-  against the device's and port's maximum (`/sys/bus/pci/devices/*/current_link_speed`,
-  `current_link_width`, `max_link_*`, no root needed), amber when a link trains
-  below what both ends support. On the workstation both NVMe drives run PCIe 3.0
-  x2 although they are x4 devices; this was found only by hand while tuning
-  read-ahead (see fedora-debugg's backlog for the hardware review).
-- [ ] [manual:2026-10-18] **Firmware in the host view.** Show the board and BIOS
-  version and date (`/sys/class/dmi/id/{board_name,bios_version,bios_date}`,
-  readable without root) on `/thermal` or the host banner, so an outdated BIOS
-  (currently 3006 from 2021-10-12) stays visible.
+  history back. **Requires human:** file (or confirm filed) the GitHub Support purge request.
 
 ### CPU temperature on Apple Silicon
 
@@ -101,6 +89,12 @@ providers or kernel drivers, and the payoff does not justify that surface.
 
 ## Done
 
+- [x] [manual:2026-10-18] **PCIe link rev limiters.** Already shipped with the fixed ceilings (#35):
+  `/thermal` has a PCIe link row per GPU, NVMe drive and NIC, amber when the slot or the trained width holds
+  the device back. Checked on the workstation: both NVMe drives show x2 of x4 in amber.
+- [x] [manual:2026-10-18] **Firmware in the host view.** `/thermal` shows the board and BIOS version and date.
+- [x] [codecov:2026-11-25] **Patch coverage on PR #64.** Latency alert routing in `cli.py` is now tested.
+- [x] [codecov:2026-11-20] **Patch coverage on PR #58.** Bundling an undated run log is now tested.
 - [x] [manual:2026-12-23] **Upload build artifacts from CI.** The `build` job keeps the wheel and sdist for 14 days.
 - [x] [manual:2026-12-23] **Move CI change detection to the shared workflow.** `ci.yml` and `scripts/ci_changes.sh`
   are the first version; switch to the one in `casonk/.github` once it exists.
@@ -109,8 +103,3 @@ providers or kernel drivers, and the payoff does not justify that surface.
   region so it no longer expands the page beyond the viewport.
 
 - [x] [manual:2026-10-18] **Benchmark suite (longer, repeatable)** — `tachometer bench` with weekly short / monthly mid / quarterly full tiers, nightly timer template, guardrails (quiet window, streaming check, upscaler paused, idle check, 78/72 °C stage stops with cool-down, lock, low priority, read-only), history in `.tachometer/bench-history.jsonl` and a Benchmarks card on `/thermal`. Follow-ups: charts of the history over time; fio-based random I/O if fio is installed.
-
-## Pending
-
-- [ ] [codecov:2026-11-25] **Raise patch coverage on PR #64: 72.973% patched, 10 changed lines have no test coverage.** Files: src/tachometer/cli.py (10 missing, 37.5%). Add tests for the uncovered lines. (codecov-pr:64, https://github.com/casonk/tachometer/pull/64#issuecomment-7155208775)
-- [ ] [codecov:2026-11-20] **Raise patch coverage on PR #58: 66.6667% patched, 1 changed lines have no test coverage.** Files: src/tachometer/server.py (1 missing, 66.66%). Add tests for the uncovered lines. (codecov-pr:58, https://github.com/casonk/tachometer/pull/58#issuecomment-7048948548)
