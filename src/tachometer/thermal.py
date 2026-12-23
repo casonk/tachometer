@@ -25,10 +25,12 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import bench
 from . import limiters as rev_limiters
 from .profile import _read_cpu_temp
 
@@ -706,6 +708,237 @@ def latest_status(samples: list[dict[str, Any]], *, now: float | None = None) ->
     }
 
 
+# Where the other services keep the limits they enforce; the variables override.
+ECU_CONFIG_ENV = "TACHOMETER_ECU_CONFIG"
+UPSCALE_ENV_ENV = "TACHOMETER_UPSCALE_ENV"
+
+
+def _ecu_limits(path: Path) -> dict[str, float]:
+    try:
+        limits = tomllib.loads(path.read_text(encoding="utf-8")).get("limits", {})
+    except (OSError, ValueError):
+        return {}
+    return {k: float(v) for k, v in limits.items() if isinstance(v, int | float)}
+
+
+def _env_numbers(path: Path) -> dict[str, float]:
+    values: dict[str, float] = {}
+    for line in _text(path).splitlines():
+        key, sep, value = line.strip().partition("=")
+        if sep and not key.startswith("#"):
+            with contextlib.suppress(ValueError):
+                values[key.strip()] = float(value.strip().strip("\"'"))
+    return values
+
+
+def _ecu_path() -> Path:
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return Path(os.environ.get(ECU_CONFIG_ENV) or config_home / "central-ecu" / "config.toml")
+
+
+def _upscale_path(tachometer_root: Path) -> Path:
+    default = tachometer_root.resolve().parent / "clockwork" / "config" / "upscale.env.local"
+    return Path(os.environ.get(UPSCALE_ENV_ENV) or default)
+
+
+# Form field -> (file, setting).
+_EDITABLE = {
+    "jobs_cpu": ("ecu", "cpu_temp_hot_c"),
+    "jobs_gpu": ("ecu", "gpu_temp_hot_c"),
+    "critical_cpu": ("ecu", "cpu_temp_critical_c"),
+    "upscaler_cpu": ("upscale", "CLOCKWORK_UPSCALE_MAX_CPU_C"),
+    "upscaler_gpu": ("upscale", "CLOCKWORK_UPSCALE_MAX_GPU_C"),
+    "bench_cpu": ("bench", "cpu"),
+    "bench_gpu": ("bench", "gpu"),
+}
+EDIT_RANGE_C = (40.0, 95.0)
+UPSCALER_UNIT = "clockwork-upscale.service"
+
+
+def _set_ecu(text: str, key: str, value: str) -> str:
+    """Replace one value inside [limits], keeping comments and everything else."""
+    section = re.search(r"(?ms)^\[limits\][^\n]*\n.*?(?=^\[|\Z)", text)
+    if not section:
+        raise ValueError("no [limits] section")
+    body, count = re.subn(rf"(?m)^([ \t]*{key}[ \t]*=[ \t]*)[^\s#]+", rf"\g<1>{value}", section[0])
+    if count != 1:
+        raise ValueError(f"{key} is not set exactly once")
+    return text[: section.start()] + body + text[section.end() :]
+
+
+def _set_env(text: str, key: str, value: str) -> str:
+    text, count = re.subn(rf"(?m)^([ \t]*{key}=).*$", rf"\g<1>{value}", text)
+    if not count:
+        raise ValueError(f"{key} is not set")
+    return text
+
+
+def _replace_file(path: Path, text: str, backup_dir: Path) -> None:
+    """Keep the previous version, then swap the new text in with the same permissions."""
+    path = path.resolve()
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup = backup_dir / f"{path.name}.previous"
+    shutil.copy2(path, backup)
+    temporary = path.with_name(f".{path.name}.tmp")
+    shutil.copy2(path, temporary)
+    temporary.write_text(text, encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _restart_upscaler(run=subprocess.run) -> tuple[bool, str]:
+    env = {**os.environ}
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    try:
+        # try-restart leaves a stopped upscaler stopped.
+        out = run(
+            ["systemctl", "--user", "try-restart", UPSCALER_UNIT],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"the upscaler could not be restarted: {exc}"
+    if out.returncode:
+        return False, f"the upscaler could not be restarted: {out.stderr.strip()}"
+    return True, "upscaler restarted if it was running"
+
+
+def save_temperature_limits(
+    tachometer_root: Path, values: dict[str, str], run=subprocess.run
+) -> tuple[bool, str]:
+    """Write the limits that differ from the files; returns (succeeded, message)."""
+    paths = {"ecu": _ecu_path(), "upscale": _upscale_path(tachometer_root)}
+    paths["bench"] = bench.limits_path(tachometer_root)
+    current = {
+        "ecu": _ecu_limits(paths["ecu"]),
+        "upscale": _env_numbers(paths["upscale"]),
+        "bench": bench.stop_limits(tachometer_root),
+    }
+    changes: dict[str, dict[str, float]] = {}
+    for field, (source, key) in _EDITABLE.items():
+        raw = values.get(field, "").strip()
+        if not raw:
+            continue
+        try:
+            number = float(raw)
+        except ValueError:
+            number = float("nan")
+        if not EDIT_RANGE_C[0] <= number <= EDIT_RANGE_C[1]:
+            low, high = EDIT_RANGE_C
+            return False, f"Temperature limits must be between {low:g} and {high:g} °C."
+        if key not in current[source]:
+            return False, f"{key} is not set in {paths[source].name}; nothing saved."
+        if number != current[source][key]:
+            changes.setdefault(source, {})[key] = number
+    if not changes:
+        return True, "Nothing changed."
+    ecu = {**current["ecu"], **changes.get("ecu", {})}
+    if ecu.get("cpu_temp_critical_c", 1000) < ecu.get("cpu_temp_hot_c", 0):
+        return False, "The all-jobs CPU limit cannot be below the heavy-jobs CPU limit."
+    # Build every new file before writing any, so a bad one leaves both untouched.
+    texts = {}
+    try:
+        for source, settings in changes.items():
+            if source == "bench":
+                continue  # our own file, written whole below
+            text = paths[source].read_text(encoding="utf-8")
+            for key, number in settings.items():
+                setter = _set_ecu if source == "ecu" else _set_env
+                text = setter(text, key, f"{number:g}")
+            if source == "ecu":
+                tomllib.loads(text)
+            texts[source] = text
+        for source, text in texts.items():
+            _replace_file(paths[source], text, tachometer_root / ".tachometer" / "limit-backups")
+        if "bench" in changes:
+            paths["bench"].parent.mkdir(parents=True, exist_ok=True)
+            temporary = paths["bench"].with_suffix(".tmp")
+            temporary.write_text(json.dumps({**current["bench"], **changes["bench"]}) + "\n")
+            os.replace(temporary, paths["bench"])
+    except (OSError, ValueError) as exc:
+        return False, f"Could not save: {exc}"
+    if "upscale" not in changes:
+        return True, "Saved. The new limits apply from the next run."
+    ok, note = _restart_upscaler(run)
+    return ok, f"Saved; {note}."
+
+
+def temperature_limits(tachometer_root: Path) -> list[dict[str, Any]]:
+    """The temperatures at which work on this host is held back, as configured now.
+
+    A source whose file is missing or does not set a value is left out rather
+    than shown with a guessed default.
+    """
+    ecu = _ecu_limits(_ecu_path())
+    upscale = _env_numbers(_upscale_path(tachometer_root))
+    stops = bench.stop_limits(tachometer_root)
+    rows = [
+        ("jobs", "Heavy scheduled jobs", "new runs are deferred",
+         ecu.get("cpu_temp_hot_c"), ecu.get("gpu_temp_hot_c")),
+        ("critical", "All scheduled jobs", "light jobs are deferred too (exempt jobs still run)",
+         ecu.get("cpu_temp_critical_c"), None),
+        ("upscaler", "Upscaler", "rendering pauses",
+         upscale.get("CLOCKWORK_UPSCALE_MAX_CPU_C"), upscale.get("CLOCKWORK_UPSCALE_MAX_GPU_C")),
+        ("bench", "Benchmarks", "load stages stop", stops["cpu"], stops["gpu"]),
+    ]  # fmt: skip
+    return [
+        {"key": key, "label": label, "effect": effect, "cpu": cpu, "gpu": gpu}
+        for key, label, effect, cpu, gpu in rows
+        if cpu is not None or gpu is not None
+    ]
+
+
+def _degrees(value: float | None) -> str:
+    return "–" if value is None else f"{value:g} °C"
+
+
+def _limit_cell(row: dict[str, Any], part: str) -> str:
+    field = f"{row['key']}_{part}"
+    value = row[part]
+    if field not in _EDITABLE or value is None:
+        return _degrees(value)
+    low, high = EDIT_RANGE_C
+    label = html.escape(f"{row['label']} {part.upper()} limit, °C")
+    return (
+        f'<input type="number" name="{field}" value="{value:g}" min="{low:g}" max="{high:g}" '
+        f'step="0.1" required aria-label="{label}"> °C'
+    )
+
+
+def _temperature_limit_card(rows: list[dict[str, Any]], range_key: str = "24h") -> str:
+    body = "".join(
+        f"<tr><td>{html.escape(row['label'])}</td><td>{_limit_cell(row, 'cpu')}</td>"
+        f"<td>{_limit_cell(row, 'gpu')}</td><td>{html.escape(row['effect'])}</td></tr>"
+        for row in rows
+    )
+    save = (
+        '<div class="controls"><button type="submit">Save temperature limits</button></div>'
+        if "<input" in body
+        else ""
+    )
+    colours = "; ".join(
+        f"{label} {LIMITS[kind][0]:g} / {LIMITS[kind][1]:g}"
+        for kind, label in (
+            ("cpu", "CPU"), ("gpu", "GPU"), ("board", "board"),
+            ("nvme", "NVMe"), ("disk", "SATA disk"),
+        )
+    )  # fmt: skip
+    return (
+        '<div class="card"><h2>Temperature limits</h2>'
+        '<div class="sub" style="margin:0 0 6px">Set in each service\'s configuration and read '
+        "when this page loads. The dashed lines on the chart mark the job and upscaler limits. "
+        "Saving a changed upscaler limit restarts the upscaler, which loses the chunk it is "
+        "rendering.</div>"
+        '<form method="post" action="/thermal/temperature-limits">'
+        f'<input type="hidden" name="range" value="{range_key}">'
+        '<table class="limits"><thead><tr><th>Applies to</th><th>CPU</th><th>GPU</th>'
+        f"<th>At the limit</th></tr></thead><tbody>{body}</tbody></table>{save}</form>"
+        f'<div class="note">Status colours above (amber / red, °C): {colours}.</div></div>'
+    )
+
+
 def build_payload(
     tachometer_root: Path, range_key: str = "24h", *, now: float | None = None
 ) -> dict:
@@ -732,6 +965,7 @@ def build_payload(
         "range": range_key,
         "resolution": resolution,
         "limits": LIMITS,
+        "temperature_limits": temperature_limits(tachometer_root),
         "status": latest_status(all_samples, now=now),
         "samples": points,
     }
@@ -809,6 +1043,7 @@ __MESSAGE__<div class="chips">__CHIPS__</div>
 <div class="card"><h2>Temperature</h2>
  <div class="sub" style="margin:0">Degrees Celsius, __TEMP_NOTE__</div>
  <div class="legend" id="legend"></div><div id="temp"></div><div class="tip" id="tip-temp"></div></div>
+__TEMP_LIMITS__
 __LIMITERS__
 __BENCH__
 <div class="card" id="power-card"><h2>GPU power</h2>
@@ -844,6 +1079,7 @@ function chart(host,tipId,series,opts){
   const t0=S[0].ts,t1=S[S.length-1].ts;
   let lo=Infinity,hi=-Infinity;
   S.forEach(p=>have.forEach(s=>{const v=p[s[0]];if(v!=null){lo=Math.min(lo,v);hi=Math.max(hi,v)}}));
+  (opts.refs||[]).forEach(r=>{lo=Math.min(lo,r.v);hi=Math.max(hi,r.v)});
   lo=opts.zero?0:Math.floor(lo/10)*10;hi=Math.max(opts.min||0,Math.ceil(hi/opts.step)*opts.step);
   if(hi<=lo)hi=lo+opts.step;
   const x=t=>L+(t-t0)/(t1-t0||1)*(W-L-R),y=v=>T+(1-(v-lo)/(hi-lo))*(H-T-B);
@@ -853,6 +1089,9 @@ function chart(host,tipId,series,opts){
     svg.append(el('text',{class:'tick',x:L-6,y:y(v)+4,'text-anchor':'end'},opts.fmt(v)))}
   for(let i=0;i<=4;i++){const t=t0+(t1-t0)*i/4;
     svg.append(el('text',{class:'tick',x:x(t),y:H-6,'text-anchor':i===0?'start':i===4?'end':'middle'},fmtX(t)))}
+  (opts.refs||[]).forEach(r=>{
+    svg.append(el('line',{x1:L,x2:W-R,y1:y(r.v),y2:y(r.v),style:'stroke:var(--ink2);stroke-dasharray:5 4'}));
+    svg.append(el('text',{class:'tick',x:r.end?W-R-4:L+4,y:y(r.v)+(r.end?12:-3),'text-anchor':r.end?'end':'start'},r.text))});
   const css=getComputedStyle(document.documentElement);
   const ends=[];
   have.forEach(s=>{let d='',pen=false,last=null;
@@ -876,7 +1115,11 @@ function chart(host,tipId,series,opts){
   hit.addEventListener('pointermove',move);
   hit.addEventListener('pointerleave',()=>{tip.style.display='none';cross.style.display='none'});
   box.append(svg);return have}
-const shown=chart('temp','tip-temp',SERIES,{h:300,step:10,min:60,endLabels:true,label:'Temperature over time',fmt:v=>Math.round(v)+'\\u00b0'})||[];
+// Job limits are labelled on the left, upscaler limits on the right, so close values stay legible.
+const REFS=(D.temperature_limits||[]).filter(r=>r.key==='jobs'||r.key==='upscaler').flatMap(r=>{
+  const at={};[['CPU',r.cpu],['GPU',r.gpu]].forEach(([n,v])=>{if(v!=null)(at[v]=at[v]||[]).push(n)});
+  return Object.entries(at).map(([v,n])=>({v:+v,end:r.key==='upscaler',text:`${r.key==='jobs'?'Job':'Upscaler'} limit ${n.join('/')} ${v}\\u00b0`}))});
+const shown=chart('temp','tip-temp',SERIES,{refs:REFS,h:300,step:10,min:60,endLabels:true,label:'Temperature over time',fmt:v=>Math.round(v)+'\\u00b0'})||[];
 document.getElementById('legend').innerHTML=shown.map(s=>`<span><i style="background:var(${s[2]})"></i>${s[1]}</span>`).join('');
 if(!chart('power','tip-power',[['gpu_w','Draw','--s2'],['gpu_cap_w','Cap','--s3']],{h:170,step:50,min:100,zero:true,endLabels:true,label:'GPU power draw and cap over time',fmt:v=>Math.round(v)+' W'}))document.getElementById('power-card').style.display='none';
 const FANS=[...new Set(S.flatMap(p=>Object.keys(p).filter(k=>k.startsWith('fan:'))))]
@@ -1075,9 +1318,8 @@ def _limiter_card(
 
 def _bench_card(tachometer_root: Path, limit: int = 12) -> str:
     """Recent nightly benchmark runs, newest first, with the headline numbers."""
-    from . import bench
-
     records = bench.load_history(bench.history_path(tachometer_root))
+    stops = bench.stop_limits(tachometer_root)
     if not records:
         return (
             '<div class="card"><h2>Benchmarks</h2><div class="sub" style="margin:0">'
@@ -1127,8 +1369,8 @@ def _bench_card(tachometer_root: Path, limit: int = 12) -> str:
     return (
         '<div class="card"><h2>Benchmarks</h2>'
         '<div class="sub" style="margin:0 0 6px">Nightly runs, newest first: weekly short, '
-        "monthly mid, quarterly full. Load stages stop at 78 °C CPU / 80 °C GPU; skipped "
-        "nights say why.</div>"
+        f"monthly mid, quarterly full. Load stages stop at {stops['cpu']:g} °C CPU / "
+        f"{stops['gpu']:g} °C GPU; skipped nights say why.</div>"
         '<div class="benchmark-table" role="region" aria-label="Benchmark results" tabindex="0">'
         '<table class="limits"><thead><tr><th>Started</th><th>Tier</th><th>Result</th>'
         "<th>Cold read</th><th>Memory copy</th><th>CPU (7-Zip)</th><th>GPU FP16</th>"
@@ -1209,6 +1451,10 @@ def render_page(
             ),
         )
         .replace("__BENCH__", _bench_card(tachometer_root))
+        .replace(
+            "__TEMP_LIMITS__",
+            _temperature_limit_card(payload["temperature_limits"], payload["range"]),
+        )
         .replace("__MESSAGE__", _message(message, message_ok))
         .replace("__DATA__", data)
     )

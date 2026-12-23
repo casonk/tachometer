@@ -132,6 +132,14 @@ bash scripts/sample_host.sh
 ```
 
 The dashboard charts the history at `/thermal`.
+The page also lists the temperature limits in force, read from
+`~/.config/central-ecu/config.toml` (`TACHOMETER_ECU_CONFIG`) and clockwork's
+`config/upscale.env.local` (`TACHOMETER_UPSCALE_ENV`), and marks them on the
+temperature chart. The job, upscaler and benchmark values can be edited and saved there
+(40–95 °C); the previous file is kept under `.tachometer/limit-backups/`, and a
+changed upscaler value restarts `clockwork-upscale.service`. Benchmark stops are
+saved to `.tachometer/bench-limits.json`, which overrides
+`TACHOMETER_BENCH_MAX_CPU_C` and `TACHOMETER_BENCH_MAX_GPU_C`.
 
 Each sample also records the host's **rev limiters**, the caps that bound how
 hard the machine may run (`src/tachometer/limiters.py`, Linux, no root needed):
