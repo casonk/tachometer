@@ -133,7 +133,8 @@ bash scripts/sample_host.sh
 
 The dashboard charts the history at `/thermal`.
 The page also lists the temperature limits in force, read from
-`~/.config/central-ecu/config.toml` (`TACHOMETER_ECU_CONFIG`) and clockwork's
+the job scheduler's config named by `TACHOMETER_ECU_CONFIG` (default
+`~/.config/tachometer/ecu.toml`) and clockwork's
 `config/upscale.env.local` (`TACHOMETER_UPSCALE_ENV`), and marks them on the
 temperature chart. The job, upscaler and benchmark values can be edited and saved there
 (40–95 °C); the previous file is kept under `.tachometer/limit-backups/`, and a
