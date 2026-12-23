@@ -41,7 +41,7 @@ depend on.
 ## Platform support
 
 The package installs and the CLI runs on Linux, macOS and Windows, verified by
-CI on every push. **How much it can actually measure differs sharply**, because
+CI whenever the package or its packaging changes. **How much it can actually measure differs sharply**, because
 most signals come from interfaces only Linux provides.
 
 | Signal source | Linux | macOS | Windows |

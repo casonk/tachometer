@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- CI runs tests only when something other than Markdown or `docs/` changes, and the install check only when `src/`, `pyproject.toml`, `README.md`, `LICENSE` or the CI definition changes (`scripts/ci_changes.sh`). A new push to a branch cancels its outdated run.
 - `/thermal` shows the configured temperature limits (central-ecu job deferral, upscaler pause, benchmark stop) in a Temperature limits card and as dashed lines on the temperature chart, and `/api/thermal` returns them as `temperature_limits`. The job, upscaler and benchmark limits can be edited there; saving a changed upscaler limit restarts `clockwork-upscale.service`.
 - Add opt-in synthetic mutation benchmarks to `service-latency`: each sample carries a unique nonce and measures both
   HTTP response and the time until that new canonical state is observable. Results are retained locally in
