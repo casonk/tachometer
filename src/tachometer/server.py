@@ -2111,6 +2111,10 @@ class _Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             form = parse_qs(self.rfile.read(length).decode("utf-8") if length else "")
             self._change_limiter(form)
+        elif parsed.path == "/thermal/temperature-limits":
+            length = int(self.headers.get("Content-Length", "0"))
+            form = parse_qs(self.rfile.read(length).decode("utf-8") if length else "")
+            self._change_temperature_limits(form)
         elif parsed.path == "/admin/settings":
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length).decode("utf-8") if length else ""
@@ -2136,6 +2140,20 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
         else:
             self._send("Not Found", "text/plain", 404)
+
+    def _change_temperature_limits(self, form: dict[str, list[str]]) -> None:
+        """Write edited temperature limits to the configuration files that hold them."""
+        from . import thermal
+
+        range_key = form.get("range", ["24h"])[0]
+        range_key = range_key if range_key in thermal.RANGES else "24h"
+        ok, message = thermal.save_temperature_limits(
+            self.__class__.tachometer_root, {key: value[0] for key, value in form.items()}
+        )
+        query = urlencode({"range": range_key, "msg": message, "ok": "1" if ok else "0"})
+        self.send_response(303)
+        self.send_header("Location", f"/thermal?{query}")
+        self.end_headers()
 
     def _change_limiter(self, form: dict[str, list[str]]) -> None:
         """Apply one limiter change through the root helper, then resample the host."""

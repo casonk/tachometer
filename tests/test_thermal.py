@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from datetime import UTC
 from pathlib import Path
 
-from tachometer import thermal
+import pytest
+
+from tachometer import bench, thermal
 
 
 def _write(path: Path, text: str) -> None:
@@ -476,3 +479,111 @@ def test_a_stale_root_reading_is_ignored(tmp_path, monkeypatch):
     assert "pressure" not in sample
     labels = [r["label"] for r in thermal.latest_status([sample], now=1_000_000)["readings"]]
     assert "Thermal pressure" not in labels
+
+
+def test_page_shows_the_configured_temperature_limits(tmp_path, monkeypatch):
+    ecu = tmp_path / "ecu.toml"
+    ecu.write_text("[limits]\ncpu_temp_hot_c = 76\ncpu_temp_critical_c = 85.5\n")
+    upscale = tmp_path / "upscale.env"
+    upscale.write_text("# comment\nCLOCKWORK_UPSCALE_MAX_GPU_C=68.4\n")
+    monkeypatch.setenv(thermal.ECU_CONFIG_ENV, str(ecu))
+    monkeypatch.setenv(thermal.UPSCALE_ENV_ENV, str(upscale))
+
+    rows = {r["key"]: r for r in thermal.temperature_limits(tmp_path)}
+    assert (rows["jobs"]["cpu"], rows["jobs"]["gpu"]) == (76, None)
+    assert rows["critical"]["cpu"] == 85.5
+    assert (rows["upscaler"]["cpu"], rows["upscaler"]["gpu"]) == (None, 68.4)
+
+    page = thermal.render_page(tmp_path, "24h", now=100)
+    assert "Temperature limits" in page and 'value="85.5"' in page and 'value="68.4"' in page
+
+
+def test_temperature_limits_without_config_files_list_only_benchmarks(tmp_path, monkeypatch):
+    monkeypatch.setenv(thermal.ECU_CONFIG_ENV, str(tmp_path / "absent.toml"))
+    monkeypatch.setenv(thermal.UPSCALE_ENV_ENV, str(tmp_path / "absent.env"))
+
+    assert [r["key"] for r in thermal.temperature_limits(tmp_path)] == ["bench"]
+
+
+@pytest.fixture
+def limit_files(tmp_path, monkeypatch):
+    ecu = tmp_path / "ecu.toml"
+    ecu.write_text(
+        "# keep me\n[limits]\ncpu_temp_hot_c = 76 # why\ncpu_temp_critical_c = 85.5\n"
+        "gpu_temp_hot_c = 76\n\n[defaults]\ntimeout = '3h'\n"
+    )
+    ecu.chmod(0o600)
+    upscale = tmp_path / "upscale.env"
+    upscale.write_text("A=1\nCLOCKWORK_UPSCALE_MAX_GPU_C=68.4\nCLOCKWORK_UPSCALE_MAX_CPU_C=74.1\n")
+    monkeypatch.setenv(thermal.ECU_CONFIG_ENV, str(ecu))
+    monkeypatch.setenv(thermal.UPSCALE_ENV_ENV, str(upscale))
+    return ecu, upscale
+
+
+def _runner(calls):
+    def run(args, **_kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    return run
+
+
+def test_saving_job_limits_edits_only_that_value(tmp_path, limit_files):
+    ecu, upscale = limit_files
+    before, calls = ecu.read_text(), []
+
+    ok, _ = thermal.save_temperature_limits(
+        tmp_path, {"jobs_cpu": "72", "upscaler_gpu": "68.4"}, run=_runner(calls)
+    )
+
+    assert ok and not calls
+    assert ecu.read_text() == before.replace("= 76 # why", "= 72 # why")
+    assert ecu.stat().st_mode & 0o777 == 0o600
+    backup = tmp_path / ".tachometer" / "limit-backups" / "ecu.toml.previous"
+    assert backup.read_text() == before
+
+
+def test_saving_an_upscaler_limit_restarts_it(tmp_path, limit_files):
+    _, upscale = limit_files
+    calls = []
+
+    ok, message = thermal.save_temperature_limits(
+        tmp_path, {"upscaler_gpu": "65"}, run=_runner(calls)
+    )
+
+    assert ok and "restarted" in message
+    assert "CLOCKWORK_UPSCALE_MAX_GPU_C=65\n" in upscale.read_text()
+    assert calls == [["systemctl", "--user", "try-restart", thermal.UPSCALER_UNIT]]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [{"jobs_cpu": "200"}, {"jobs_cpu": "hot"}, {"jobs_cpu": "nan"}, {"critical_cpu": "70"}],
+)
+def test_bad_temperature_limits_change_nothing(tmp_path, limit_files, values):
+    before = [p.read_text() for p in limit_files]
+
+    ok, _ = thermal.save_temperature_limits(tmp_path, values, run=_runner([]))
+
+    assert not ok
+    assert [p.read_text() for p in limit_files] == before
+
+
+def test_saved_benchmark_stops_are_used_by_the_next_run(tmp_path, limit_files, monkeypatch):
+    ok, _ = thermal.save_temperature_limits(tmp_path, {"bench_gpu": "75"}, run=_runner([]))
+
+    assert ok
+    assert bench.stop_limits(tmp_path) == {"cpu": bench.MAX_CPU_C, "gpu": 75.0}
+    assert 'name="bench_gpu" value="75"' in thermal.render_page(tmp_path, "24h", now=100)
+    seen = []
+    monkeypatch.setattr(bench, "ffmpeg_in_units", lambda units: [])
+    monkeypatch.setattr(bench, "idle_problem", lambda gpu: None)
+    monkeypatch.setattr(bench, "gpu_reading", lambda: None)
+    monkeypatch.setattr(bench, "_lower_priority", lambda: None)
+    monkeypatch.setattr(
+        bench,
+        "measure",
+        lambda tier, config: seen.append(config.max_gpu_c) or {"results": {}, "stopped_by": None},
+    )
+    bench.run(tmp_path, "short", config=bench.BenchConfig(pause_units=()))
+    assert seen == [75.0]
