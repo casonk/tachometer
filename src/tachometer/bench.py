@@ -25,8 +25,10 @@ an optional Python with PyTorch for the GPU compute test.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime as dt
 import fcntl
+import functools
 import json
 import mmap
 import os
@@ -50,6 +52,8 @@ except ModuleNotFoundError:  # Python 3.10
 
 HISTORY_NAME = "bench-history.jsonl"
 CONFIG_NAME = "bench.local.toml"
+# Stop temperatures saved from the /thermal page; they override the variables below.
+LIMITS_NAME = "bench-limits.json"
 LOCK_NAME = "bench.lock"
 # Days between runs of each tier; a run of a longer tier also counts for the shorter ones.
 INTERVAL_DAYS = {"full": 90, "mid": 30, "short": 7}
@@ -89,6 +93,8 @@ PLANS = {
 
 @dataclass
 class BenchConfig:
+    max_cpu_c: float = MAX_CPU_C
+    max_gpu_c: float = MAX_GPU_C
     volumes: dict[str, str] = field(default_factory=dict)
     pause_units: list[str] = field(default_factory=lambda: ["clockwork-upscale.service"])
     busy_units: list[str] = field(default_factory=lambda: ["clockwork-web.service"])
@@ -132,6 +138,22 @@ def load_config(path: Path) -> BenchConfig:
 
 def history_path(root: Path) -> Path:
     return root / ".tachometer" / HISTORY_NAME
+
+
+def limits_path(root: Path) -> Path:
+    return root / ".tachometer" / LIMITS_NAME
+
+
+def stop_limits(root: Path) -> dict[str, float]:
+    """The CPU and GPU temperatures at which a run under ``root`` stops its load."""
+    limits = {"cpu": MAX_CPU_C, "gpu": MAX_GPU_C}
+    try:
+        saved = json.loads(limits_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return limits
+    if isinstance(saved, dict):
+        limits.update({k: float(saved[k]) for k in limits if isinstance(saved.get(k), int | float)})
+    return limits
 
 
 def load_history(path: Path) -> list[dict[str, Any]]:
@@ -559,8 +581,10 @@ def cool_down(
     return False
 
 
-def measure(tier: str, config: BenchConfig, guard_factory=Guard) -> dict[str, Any]:
+def measure(tier: str, config: BenchConfig, guard_factory=None) -> dict[str, Any]:
     """Run one tier's measurements; returns results and whether a limit stopped it."""
+    if guard_factory is None:
+        guard_factory = functools.partial(Guard, max_cpu=config.max_cpu_c, max_gpu=config.max_gpu_c)
     plan = PLANS[tier]
     results: dict[str, Any] = {"nic": nic_counters()}
     gpu = gpu_reading()
@@ -622,6 +646,8 @@ def run(
     now = time.time() if now is None else now
     config = config or load_config(root / "config" / "tachometer" / CONFIG_NAME)
     history = history_path(root)
+    limits = stop_limits(root)
+    config = dataclasses.replace(config, max_cpu_c=limits["cpu"], max_gpu_c=limits["gpu"])
     record: dict[str, Any] = {"started_at": now, "tier": tier, "host": platform.node()}
 
     def finish(status: str, **extra: Any) -> dict[str, Any]:
