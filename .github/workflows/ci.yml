@@ -2,13 +2,52 @@ name: CI
 
 on: [push, pull_request, workflow_dispatch]
 
+# A new push to a branch cancels its outdated run. Runs on main are never
+# grouped: each compares only its own push, so none may be dropped.
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # Which of the jobs below does this change need? A branch is compared with
+  # where it left main, so a docs-only follow-up commit still tests its code.
+  # A manual run has no base and runs everything.
+  changes:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tests: ${{ steps.decide.outputs.tests }}
+      install: ${{ steps.decide.outputs.install }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          case "$EVENT:$REF" in
+            workflow_dispatch:*) base="" ;;
+            pull_request:*) base="$(git merge-base "$PR_BASE" HEAD || true)" ;;
+            push:refs/heads/main) base="$BEFORE" ;;
+            push:refs/heads/*) base="$(git merge-base origin/main HEAD || true)" ;;
+            *) base="" ;;
+          esac
+          bash scripts/ci_changes.sh "$base" | tee -a "$GITHUB_OUTPUT"
+
   # Does the installed distribution work, on each OS we claim to support?
   # python-ci below imports the source tree on ubuntu; this installs the package
   # the way a user would and then runs the console script. pip writes that
   # launcher without checking its entry point resolves, so the two can disagree.
   install-check:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: changes
+    if: needs.changes.outputs.install == 'true'
     uses: casonk/.github/.github/workflows/install-check.yml@main
     with:
       # Floor and ceiling of requires-python = ">=3.10". The floor also
@@ -18,7 +57,8 @@ jobs:
       install-extra: dev
 
   ci:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: changes
+    if: needs.changes.outputs.tests == 'true'
     uses: casonk/.github/.github/workflows/python-ci.yml@main
     with:
       python-versions: auto
