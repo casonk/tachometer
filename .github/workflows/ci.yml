@@ -12,9 +12,8 @@ jobs:
   # Which of the jobs below does this change need? See change-detection.yml.
   changes:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    uses: casonk/.github/.github/workflows/change-detection.yml@ci/change-detection
+    uses: casonk/.github/.github/workflows/change-detection.yml@main
     with:
-      shared-ref: ci/change-detection
       # Tests skip only for documentation; the install check runs for whatever
       # can change the built package or the check itself.
       rules: |
