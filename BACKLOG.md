@@ -101,6 +101,7 @@ providers or kernel drivers, and the payoff does not justify that surface.
 
 ## Done
 
+- [x] [manual:2026-12-23] **Upload build artifacts from CI.** The `build` job keeps the wheel and sdist for 14 days.
 - [x] [manual:2026-12-23] **Move CI change detection to the shared workflow.** `ci.yml` and `scripts/ci_changes.sh`
   are the first version; switch to the one in `casonk/.github` once it exists.
 - [x] [manual:2026-10-26] **Keep thermal benchmark results accessible on mobile.**
@@ -111,7 +112,5 @@ providers or kernel drivers, and the payoff does not justify that surface.
 
 ## Pending
 
-- [ ] [manual:2026-12-23] **Upload build artifacts from CI.** Attach the wheel and sdist to CI runs when the install-check
-  paths changed, with a short `retention-days`; release publishing stays as it is.
 - [ ] [codecov:2026-11-25] **Raise patch coverage on PR #64: 72.973% patched, 10 changed lines have no test coverage.** Files: src/tachometer/cli.py (10 missing, 37.5%). Add tests for the uncovered lines. (codecov-pr:64, https://github.com/casonk/tachometer/pull/64#issuecomment-7155208775)
 - [ ] [codecov:2026-11-20] **Raise patch coverage on PR #58: 66.6667% patched, 1 changed lines have no test coverage.** Files: src/tachometer/server.py (1 missing, 66.66%). Add tests for the uncovered lines. (codecov-pr:58, https://github.com/casonk/tachometer/pull/58#issuecomment-7048948548)
