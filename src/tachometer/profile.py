@@ -721,20 +721,8 @@ def write_summary(summary_path: str | Path, summary: dict[str, Any]) -> None:
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
-def summarize_delta_pairs(profile_path: str | Path) -> dict[str, Any]:
-    """Compute resource deltas from matched pre/post sample pairs.
-
-    Pairs are matched sequentially per name: each 'post' sample consumes the
-    most recent 'pre' sample with the same name.  Snapshot-only profiles that
-    lack pre/post pairs return ``{"pair_count": 0}``.
-    """
-    profile_path = Path(profile_path)
-    if not profile_path.exists():
-        return {"pair_count": 0}
-
-    data = _read_profile_document(profile_path)
-    samples = data.get("samples", [])
-
+def _delta_pairs(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Post-minus-pre changes for each matched pre/post sample pair, oldest first."""
     pending_pre: dict[str, dict[str, Any]] = {}
     deltas: list[dict[str, Any]] = []
     for sample in samples:
@@ -759,6 +747,73 @@ def summarize_delta_pairs(profile_path: str | Path) -> dict[str, Any]:
                     delta[key] = sv - pv
             if delta:
                 deltas.append(delta)
+    return deltas
+
+
+_LIGHT_WINDOW = 5  # number of most-recent readings a stoplight remembers
+
+
+def recent_readings(
+    profile_path: str | Path, view: str, limit: int = _LIGHT_WINDOW
+) -> list[dict[str, Any]]:
+    """The last readings of one view, oldest first, each shaped like that view's summary.
+
+    Feeding one to the view's evaluate function gives the lights for that reading
+    alone, so a light that moves between colours is not averaged away.
+    """
+    profile_path = Path(profile_path)
+    if not profile_path.exists():
+        return []
+    data = _read_profile_document(profile_path)
+
+    if view == "process":
+        readings = []
+        for run in [r for r in data.get("runs", []) if "proc_avg_cpu_percent" in r][-limit:]:
+            readings.append(
+                {
+                    "avg_proc_cpu_percent": run.get("proc_avg_cpu_percent"),
+                    "avg_proc_peak_cpu_percent": run.get("proc_peak_cpu_percent"),
+                    "avg_proc_memory_rss_bytes": run.get("proc_avg_memory_rss_bytes"),
+                    "avg_proc_peak_memory_rss_bytes": run.get("proc_peak_memory_rss_bytes"),
+                    "avg_runtime_seconds": run.get("runtime_seconds"),
+                    "avg_proc_peak_thread_count": run.get("proc_peak_thread_count"),
+                    "avg_proc_major_faults": run.get("proc_major_faults"),
+                    "avg_proc_involuntary_ctx_switches": run.get("proc_involuntary_ctx_switches"),
+                    "fail_count": int(run.get("returncode", 0) != 0),
+                }
+            )
+        return readings
+
+    samples = data.get("samples", [])
+    if view == "delta":
+        return [
+            {f"avg_delta_{key}": value for key, value in delta.items()}
+            for delta in _delta_pairs(samples)[-limit:]
+        ]
+    return [
+        {
+            **{f"avg_{key}": value for key, value in sample.items()},
+            **{f"latest_{key}": value for key, value in sample.items()},
+        }
+        for sample in samples[-limit:]
+    ]
+
+
+def summarize_delta_pairs(profile_path: str | Path) -> dict[str, Any]:
+    """Compute resource deltas from matched pre/post sample pairs.
+
+    Pairs are matched sequentially per name: each 'post' sample consumes the
+    most recent 'pre' sample with the same name.  Snapshot-only profiles that
+    lack pre/post pairs return ``{"pair_count": 0}``.
+    """
+    profile_path = Path(profile_path)
+    if not profile_path.exists():
+        return {"pair_count": 0}
+
+    data = _read_profile_document(profile_path)
+    samples = data.get("samples", [])
+
+    deltas = _delta_pairs(samples)
 
     if not deltas:
         return {"pair_count": 0}

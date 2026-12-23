@@ -382,3 +382,15 @@ class TestAdminSettingsPost:
         response = post(httpd, "/api/run-all?view=host", "", self.same_origin(httpd))
         assert response.status == 303 and response.getheader("Location") == "/?view=host"
         assert len(started) == 1
+
+    def test_run_repo_starts_only_a_known_repo(self, dashboard, monkeypatch):
+        httpd, _ = dashboard
+        started = []
+        monkeypatch.setattr(
+            "tachometer.server._start_snapshot_run", lambda root, repo: started.append(repo)
+        )
+        origin = self.same_origin(httpd)
+        response = post(httpd, "/api/run-repo?repo=tachometer&view=process", "", origin)
+        assert response.status == 303 and response.getheader("Location") == "/?view=process"
+        assert post(httpd, "/api/run-repo?repo=../x", "", origin).status == 404
+        assert started == ["tachometer"]

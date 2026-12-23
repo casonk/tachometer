@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .agent_usage import collect_agent_utilization
 from .backlog import prune_resolved_backlog, update_backlog
+from .light_history import record_lights
 from .manifest import load_manifest
 from .notify import notify_new_red_lights, send_to_channels
 from .profile import (
@@ -22,9 +23,15 @@ from .profile import (
     summarize_samples,
     write_summary,
 )
+from .repo_limits import calibrate, thresholds_for
 from .settings import load_settings, retention, settings_path
-from .stoplight import evaluate as stoplight_evaluate
-from .stoplight import evaluate_delta, evaluate_host, evaluate_process
+from .stoplight import (
+    HOST_THRESHOLDS,
+    evaluate_delta,
+    evaluate_host,
+    evaluate_process,
+    evaluate_repo,
+)
 
 
 def _maybe_notify(manifest, newly_opened: list) -> None:
@@ -92,8 +99,14 @@ def _snapshot(args: argparse.Namespace) -> int:
     )
     summary = summarize_samples(manifest.profile_path)
     write_summary(manifest.summary_path, summary)
+    own = thresholds_for(calibrate(manifest.profile_path), "system")
+    record_lights(manifest.profile_path, "system", evaluate_repo, own)
     backlog_path = manifest.profile_path.parent / "backlog.json"
-    _, newly_opened = update_backlog(backlog_path, "system", stoplight_evaluate(summary))
+    _, newly_opened = update_backlog(
+        backlog_path,
+        "system",
+        evaluate_repo(summary, own),
+    )
     prune_resolved_backlog(backlog_path, resolved_days=ret["backlog_resolved_days"])
     _maybe_notify(manifest, newly_opened)
     print(json.dumps(payload, indent=2))
@@ -181,6 +194,7 @@ def _host_snapshot(args: argparse.Namespace) -> int:
     )
     summary = summarize_samples(manifest.host_profile_path)
     write_summary(manifest.host_summary_path, summary)
+    record_lights(manifest.host_profile_path, "host", evaluate_host, HOST_THRESHOLDS)
     host_backlog_path = manifest.host_profile_path.parent / "host-backlog.json"
     _, newly_opened = update_backlog(host_backlog_path, "host", evaluate_host(summary))
     prune_resolved_backlog(host_backlog_path, resolved_days=ret["backlog_resolved_days"])
@@ -216,16 +230,31 @@ def _run(args: argparse.Namespace) -> int:
         repo_metadata=manifest.repo_metadata(),
     )
     write_summary(manifest.summary_path, record["summary"])
+    limits = calibrate(manifest.profile_path)
+    views = [("system", evaluate_repo), ("delta", evaluate_delta)]
+    # A run without per-process data would log the previous run a second time.
+    if "proc_avg_cpu_percent" in record:
+        views.append(("process", evaluate_process))
+    for view, evaluate in views:
+        record_lights(manifest.profile_path, view, evaluate, thresholds_for(limits, view))
     backlog_path = manifest.profile_path.parent / "backlog.json"
-    _, sys_new = update_backlog(backlog_path, "system", stoplight_evaluate(record["summary"]))
+    _, sys_new = update_backlog(
+        backlog_path, "system", evaluate_repo(record["summary"], thresholds_for(limits, "system"))
+    )
     delta_new: list = []
     delta_summary = summarize_delta_pairs(manifest.profile_path)
     if delta_summary.get("pair_count", 0) > 0:
-        _, delta_new = update_backlog(backlog_path, "delta", evaluate_delta(delta_summary))
+        _, delta_new = update_backlog(
+            backlog_path, "delta", evaluate_delta(delta_summary, thresholds_for(limits, "delta"))
+        )
     run_new: list = []
     run_summary = summarize_run_records(manifest.profile_path)
     if run_summary.get("qualifying_run_count", 0) > 0:
-        _, run_new = update_backlog(backlog_path, "process", evaluate_process(run_summary))
+        _, run_new = update_backlog(
+            backlog_path,
+            "process",
+            evaluate_process(run_summary, thresholds_for(limits, "process")),
+        )
     s = settings_path(args.manifest)
     ret = retention(load_settings(s))
     prune_profile_by_age(
@@ -237,6 +266,12 @@ def _run(args: argparse.Namespace) -> int:
     _maybe_notify(manifest, sys_new + delta_new + run_new)
     print(json.dumps(record, indent=2))
     return int(record["returncode"])
+
+
+def _limits(args: argparse.Namespace) -> int:
+    manifest = load_manifest(args.manifest)
+    print(json.dumps(calibrate(manifest.profile_path, reset=args.reset), indent=2))
+    return 0
 
 
 def _summarize(args: argparse.Namespace) -> int:
@@ -353,6 +388,15 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--name", default=None)
     run_parser.add_argument("command", nargs=argparse.REMAINDER)
     run_parser.set_defaults(func=_run)
+
+    limits_parser = subparsers.add_parser(
+        "limits", help="Print this repo's own stoplight limits, setting any that are missing"
+    )
+    limits_parser.add_argument("--manifest", required=True)
+    limits_parser.add_argument(
+        "--reset", action="store_true", help="Set every limit again from the current history"
+    )
+    limits_parser.set_defaults(func=_limits)
 
     summarize_parser = subparsers.add_parser("summarize", help="Print the current JSON summary")
     summarize_parser.add_argument("--manifest", required=True)

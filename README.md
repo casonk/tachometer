@@ -225,6 +225,17 @@ Thermal pressure light (Nominal, Fair, Serious, Critical); Intel Macs also get
 CPU and GPU die temperature and fan speed. Apple Silicon `powermetrics` reports
 no temperatures, only pressure and power. `--uninstall` removes the daemon.
 
+Each repo gets its own stoplight limits from its history, fixed once set.
+Print them, or set them again after a deliberate change in the repo:
+
+```bash
+tachometer limits --manifest config/tachometer/profile.toml
+tachometer limits --manifest config/tachometer/profile.toml --reset
+```
+
+Every snapshot and run also appends its lights, values and limits to
+`.tachometer/stoplight-history.jsonl`, which is kept for tuning limits later.
+
 Serve the dashboard on loopback only:
 
 ```bash

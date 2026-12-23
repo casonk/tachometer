@@ -194,6 +194,27 @@ def evaluate(
     )
 
 
+# Lights that describe the repo itself. The other summary metrics are machine-wide
+# readings taken while the repo was snapshotted, and belong to the host stoplight.
+REPO_LIGHT_KEYS = ("repo_size", "artefact_size")
+
+
+def evaluate_repo(
+    summary: dict[str, Any], thresholds: dict[str, dict[str, float]] | None = None
+) -> dict[str, Any]:
+    """Stoplight for one repo: only the repo's own metrics set lights and backoff."""
+    result = evaluate(summary, thresholds)
+    lights = {key: result["lights"][key] for key in REPO_LIGHT_KEYS}
+    known = {key: light for key, light in lights.items() if light != "unknown"}
+    overall = worst_light(known) if known else "unknown"
+    return {
+        "metrics": result["metrics"],
+        "lights": lights,
+        "overall_light": overall,
+        "backoff_action": backoff_action(overall),
+    }
+
+
 def evaluate_host(
     summary: dict[str, Any],
     thresholds: dict[str, dict[str, float]] | None = None,
