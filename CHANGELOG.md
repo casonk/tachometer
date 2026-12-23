@@ -7,6 +7,7 @@
 - Repo stoplights now use only the repo's own metrics (size, build artefacts, runs). Machine-wide CPU, memory, swap, disk and GPU readings stay on the host banner and no longer turn every repo yellow or red, or open per-repo backlog entries.
 - Each dashboard row has an **Update** button that re-profiles just that repo.
 - A repo whose only red light is a failed run shows **FAILED** instead of **THROTTLE**.
+- CI uploads the wheel and sdist (kept 14 days) when the packaged files change.
 - CI runs tests only when something other than Markdown or `docs/` changes, and the install check only when `src/`, `pyproject.toml`, `README.md`, `LICENSE` or the CI definition changes (the shared `change-detection.yml`). A new push to a branch cancels its outdated run.
 - `/thermal` shows the configured temperature limits (job scheduler deferral, upscaler pause, benchmark stop) in a Temperature limits card and as dashed lines on the temperature chart, and `/api/thermal` returns them as `temperature_limits`. The job, upscaler and benchmark limits can be edited there; saving a changed upscaler limit restarts `clockwork-upscale.service`.
 - Add opt-in synthetic mutation benchmarks to `service-latency`: each sample carries a unique nonce and measures both
