@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- Every snapshot and profiled run appends its stoplight results, values and the limits in force to `.tachometer/stoplight-history.jsonl` (host readings included, `view` = `host`). The file is never pruned, so a later tool can tune limits from it.
+- Each repo has its own limits, set once from its history (`.tachometer/limits.json`): yellow above the 75th percentile of its successful readings, red well past anything seen. They are set on the next snapshot or run once a metric has 5 readings, then stay fixed; `tachometer limits --manifest … --reset` sets them again. `/api/status` lists them as `limits`.
+- Stoplights have three lamps. Every colour seen in the last 5 readings is lit and the latest one is ringed, so a light that moves between green and yellow shows both. Rows and host chips have them, the **Lights** bar counts how many repos changed colour per metric (⇄), and the host banner gains a **Swap** chip. `/api/status` carries the same as `history` on the host and on each repo view: the latest colour and the count of each colour, overall and per light.
+- Repo stoplights now use only the repo's own metrics (size, build artefacts, runs). Machine-wide CPU, memory, swap, disk and GPU readings stay on the host banner and no longer turn every repo yellow or red, or open per-repo backlog entries.
+- Each dashboard row has an **Update** button that re-profiles just that repo.
+- A repo whose only red light is a failed run shows **FAILED** instead of **THROTTLE**.
 - CI runs tests only when something other than Markdown or `docs/` changes, and the install check only when `src/`, `pyproject.toml`, `README.md`, `LICENSE` or the CI definition changes (the shared `change-detection.yml`). A new push to a branch cancels its outdated run.
 - `/thermal` shows the configured temperature limits (job scheduler deferral, upscaler pause, benchmark stop) in a Temperature limits card and as dashed lines on the temperature chart, and `/api/thermal` returns them as `temperature_limits`. The job, upscaler and benchmark limits can be edited there; saving a changed upscaler limit restarts `clockwork-upscale.service`.
 - Add opt-in synthetic mutation benchmarks to `service-latency`: each sample carries a unique nonce and measures both

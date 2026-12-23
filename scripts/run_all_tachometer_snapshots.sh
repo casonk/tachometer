@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# With a repo directory name, update only that repo and skip the host snapshots.
+only="${1:-}"
+
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tachometer_root="$(cd "$script_dir/.." && pwd)"
 portfolio_root="$(cd "$tachometer_root/../.." && pwd)"
@@ -40,21 +43,26 @@ PYEOF
 failed=0
 manifest_path="$tachometer_root/config/tachometer/profile.toml"
 
-printf "==> host: snapshot\n"
-if ! PYTHONPATH="$tachometer_src" python3 -m tachometer.cli host-snapshot --manifest "$manifest_path"; then
-  printf "FAILED host snapshot: %s\n" "$tachometer_root" >&2
-  ((failed++)) || true
-fi
+if [ -z "$only" ]; then
+  printf "==> host: snapshot\n"
+  if ! PYTHONPATH="$tachometer_src" python3 -m tachometer.cli host-snapshot --manifest "$manifest_path"; then
+    printf "FAILED host snapshot: %s\n" "$tachometer_root" >&2
+    ((failed++)) || true
+  fi
 
-printf "==> host: agent utilization\n"
-if ! PYTHONPATH="$tachometer_src" python3 -m tachometer.cli agent-utilization --manifest "$manifest_path"; then
-  printf "FAILED agent utilization snapshot: %s\n" "$tachometer_root" >&2
-  ((failed++)) || true
+  printf "==> host: agent utilization\n"
+  if ! PYTHONPATH="$tachometer_src" python3 -m tachometer.cli agent-utilization --manifest "$manifest_path"; then
+    printf "FAILED agent utilization snapshot: %s\n" "$tachometer_root" >&2
+    ((failed++)) || true
+  fi
 fi
 
 while IFS=$'\037' read -r repo_dir run_cmd no_run_reason; do
   runner="$repo_dir/scripts/run_tachometer_profile.sh"
   name="$(basename "$repo_dir")"
+  if [ -n "$only" ] && [ "$name" != "$only" ]; then
+    continue
+  fi
 
   if [ ! -f "$runner" ]; then
     printf "SKIP %s (no runner script)\n" "$name"

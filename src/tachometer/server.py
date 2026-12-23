@@ -37,20 +37,24 @@ except ModuleNotFoundError:  # pragma: no cover - python < 3.11
 from dataclasses import asdict
 
 from .backlog import load_backlog, open_items
-from .profile import collect_host_resource_snapshot, summarize_delta_pairs, summarize_run_records
+from .profile import (
+    collect_host_resource_snapshot,
+    recent_readings,
+    summarize_delta_pairs,
+    summarize_run_records,
+)
+from .repo_limits import LIMITS_NAME, load_limits, thresholds_for
 from .settings import load_settings, save_settings
 from .stoplight import (
     DEFAULT_THRESHOLDS,
-    DELTA_THRESHOLDS,
-    PROCESS_THRESHOLDS,
     backoff_action,
     evaluate_delta,
     evaluate_host,
     evaluate_process,
+    evaluate_repo,
     light_max,
     worst_light,
 )
-from .stoplight import evaluate as stoplight_evaluate
 
 
 def _portfolio_site():
@@ -222,8 +226,8 @@ def _first_header_value(value: object) -> str:
     return str(value or "").split(",", 1)[0].strip()
 
 
-def _start_snapshot_run(tachometer_root: Path) -> bool:
-    """Launch run_all_tachometer_snapshots.sh in the background.
+def _start_snapshot_run(tachometer_root: Path, repo: str | None = None) -> bool:
+    """Launch run_all_tachometer_snapshots.sh in the background, for one repo if named.
 
     Returns True if the run was started, False if one is already in progress.
     stdout+stderr are written to .tachometer/run-all.log for debugging.
@@ -244,7 +248,7 @@ def _start_snapshot_run(tachometer_root: Path) -> bool:
     def _run() -> None:
         with open(log_path, "w", encoding="utf-8") as log_f:
             proc = subprocess.Popen(
-                ["bash", str(script)],
+                ["bash", str(script), *([repo] if repo else [])],
                 cwd=str(tachometer_root),
                 stdout=log_f,
                 stderr=subprocess.STDOUT,
@@ -295,6 +299,22 @@ def _category_from_path(path_str: str) -> str:
     return stripped.split("/")[0] if "/" in stripped else stripped
 
 
+_VIEW_EVALUATORS = {
+    "system": evaluate_repo,
+    "delta": evaluate_delta,
+    "process": evaluate_process,
+    "host": evaluate_host,
+}
+
+
+def _light_history(
+    profile_path: Path, view: str, thresholds: dict[str, dict[str, float]] | None = None
+) -> list[dict[str, Any]]:
+    """Stoplight results for each recent reading of a view, oldest first."""
+    evaluate = _VIEW_EVALUATORS[view]
+    return [evaluate(reading, thresholds) for reading in recent_readings(profile_path, view)]
+
+
 def gather_repo_data(tachometer_root: Path) -> list[dict[str, Any]]:
     portfolio_root = _portfolio_root(tachometer_root)
     repos = _load_downstream_repos(tachometer_root)
@@ -316,18 +336,23 @@ def gather_repo_data(tachometer_root: Path) -> list[dict[str, Any]]:
         summary = _load_json(repo_dir / ".tachometer" / "summary.json")
         has_data = bool(summary.get("sample_count", 0))
 
-        # System stoplight — from summary.json averages
-        stoplight_system = stoplight_evaluate(summary) if has_data else {}
+        limits = load_limits(repo_dir / ".tachometer" / LIMITS_NAME)
+        thresholds = {view: thresholds_for(limits, view) for view in ("system", "delta", "process")}
+
+        # Repo stoplight — the repo's own metrics from summary.json
+        stoplight_system = evaluate_repo(summary, thresholds["system"]) if has_data else {}
 
         # Delta stoplight — from pre/post sample pairs in profile.json
         delta_summary = summarize_delta_pairs(profile_path)
         has_delta = delta_summary.get("pair_count", 0) > 0
-        stoplight_delta = evaluate_delta(delta_summary) if has_delta else {}
+        stoplight_delta = evaluate_delta(delta_summary, thresholds["delta"]) if has_delta else {}
 
         # Process stoplight — from psutil run records in profile.json
         run_summary = summarize_run_records(profile_path) if repo.get("run_command") else {}
         has_process = run_summary.get("qualifying_run_count", 0) > 0
-        stoplight_process = evaluate_process(run_summary) if has_process else {}
+        stoplight_process = (
+            evaluate_process(run_summary, thresholds["process"]) if has_process else {}
+        )
 
         backlog = load_backlog(repo_dir / ".tachometer" / "backlog.json")
         results.append(
@@ -346,6 +371,12 @@ def gather_repo_data(tachometer_root: Path) -> list[dict[str, Any]]:
                 "stoplight_system": stoplight_system,
                 "stoplight_delta": stoplight_delta,
                 "stoplight_process": stoplight_process,
+                "history": {
+                    view: _light_history(profile_path, view, thresholds[view])
+                    for view in ("system", "delta", "process")
+                    if view != "process" or repo.get("run_command")
+                },
+                "limits": limits,
                 "backlog": backlog,
                 "backlog_open": len(open_items(backlog)),
                 "last_run_ts": summary.get("latest_sample_at"),
@@ -364,6 +395,7 @@ def gather_host_data(host_summary_path: Path) -> dict[str, Any]:
         "has_data": has_data,
         "summary": summary,
         "stoplight_host": stoplight_host,
+        "history": _light_history(host_summary_path.parent / "host-profile.json", "host"),
         "backlog": host_backlog,
         "backlog_open": len(open_items(host_backlog)),
     }
@@ -531,9 +563,9 @@ def _dot(light: str) -> str:
     )
 
 
-def _badge(light: str) -> str:
+def _badge(light: str, label: str | None = None) -> str:
     c = _LIGHT_COLOR.get(light, "var(--muted)")
-    label = _LIGHT_LABEL.get(light, "—")
+    label = label or _LIGHT_LABEL.get(light, "—")
     return (
         f'<span style="background:{c};color:var(--accent-ink);padding:2px 8px;border-radius:4px;'
         f'font-size:0.7rem;font-weight:700;letter-spacing:.04em">{label}</span>'
@@ -555,11 +587,84 @@ def _temperature_light(value: float, yellow_at: float, red_at: float) -> str:
     return "green"
 
 
-def _banner_metric(label: str, value: str, light: str) -> str:
+def _seen(history: list[dict[str, Any]], light_key: str | None = None) -> set[str]:
+    """Colours a light (the overall one when no key) showed across recent readings."""
+    colours = {
+        result.get("lights", {}).get(light_key) if light_key else result.get("overall_light")
+        for result in history
+    }
+    return colours & {"green", "yellow", "red"}
+
+
+def _count_readings(colours: list[Any]) -> dict[str, Any]:
+    return {
+        "latest": colours[-1] if colours else "unknown",
+        "counts": {c: colours.count(c) for c in ("green", "yellow", "red", "unknown")},
+    }
+
+
+def _history_summary(history: list[dict[str, Any]]) -> dict[str, Any]:
+    """Latest colour and per-colour counts over the recent readings, overall and per light."""
+    keys = history[-1].get("lights", {}) if history else {}
+    return {
+        "readings": len(history),
+        **_count_readings([result.get("overall_light", "unknown") for result in history]),
+        "lights": {
+            key: _count_readings(
+                [result.get("lights", {}).get(key, "unknown") for result in history]
+            )
+            for key in keys
+        },
+    }
+
+
+def _lamps(history: list[dict[str, Any]], light_key: str | None = None) -> str:
+    """Three-lamp stoplight: every colour seen is lit, the latest one is ringed."""
+    if not history:
+        return ""
+    seen = _seen(history, light_key)
+    latest = history[-1]
+    now = latest.get("lights", {}).get(light_key) if light_key else latest.get("overall_light")
+    lamps = "".join(
+        f'<span class="lamp{" now" if colour == now else ""}" data-lit="{int(colour in seen)}" '
+        f'style="display:inline-block;width:10px;height:10px;border-radius:50%;margin:0 2px;'
+        f"background:{_LIGHT_COLOR[colour]};opacity:{1 if colour in seen else 0.15};"
+        f'{"outline:1px solid var(--text);outline-offset:1px;" if colour == now else ""}"></span>'
+        for colour in ("green", "yellow", "red")
+    )
+    flicker = [
+        _METRIC_LABELS.get(key, key)
+        for key in latest.get("lights", {})
+        if len(_seen(history, key)) > 1
+    ]
+    counts = _history_summary(history)
+    counts = (counts["lights"].get(light_key, {}) if light_key else counts).get("counts", {})
+    tallies = ", ".join(
+        f"{colour} {counts.get(colour, 0)}" for colour in ("green", "yellow", "red")
+    )
+    title = f"Last {len(history)} readings: {tallies}. Ringed is the latest."
+    if flicker and not light_key:
+        title += f" Changing: {', '.join(flicker)}."
+    return (
+        f'<span title="{title}" style="display:inline-block;margin-right:6px;'
+        f'white-space:nowrap;vertical-align:middle">{lamps}</span>'
+    )
+
+
+def _status_cell(repo: dict[str, Any], view: str) -> str:
+    """Lamps for the recent readings, labelled with the latest one."""
+    history = repo.get("history", {}).get(view, [])
+    current = history[-1] if history else repo[f"stoplight_{view}"]
+    light = current.get("overall_light", "unknown")
+    label = "FAILED" if _only_run_failed(current) else None
+    return f"{_lamps(history) or _dot(light)}{_badge(light, label)}"
+
+
+def _banner_metric(label: str, value: str, light: str, lamps: str = "") -> str:
     c = _LIGHT_COLOR.get(light, "var(--muted)")
     return (
         f'<span style="padding:6px 10px;border:1px solid var(--border);border-radius:999px;'
-        f'background:var(--bg);font-size:0.78rem;color:var(--text)">{label}&nbsp;'
+        f'background:var(--bg);font-size:0.78rem;color:var(--text)">{lamps}{label}&nbsp;'
         f'<strong style="color:{c}">{value}</strong></span>'
     )
 
@@ -593,32 +698,44 @@ def _render_host_banner(host: dict[str, Any]) -> str:
     gpu_fan = summary.get("avg_gpu_fan_pct")
     fan_rpm = summary.get("avg_fan_rpm_max")
 
+    history = host.get("history", [])
     chips = [
         _banner_metric(
             "Host" + host_badge,
             hostname or _LIGHT_LABEL.get(stoplight.get("overall_light", "unknown"), "—"),
             stoplight.get("overall_light", "unknown"),
+            _lamps(history),
         ),
         _banner_metric("Up", _fmt_uptime(uptime), "unknown"),
         _banner_metric(
             "CPU",
             _fmt_pct(metrics.get("cpu_percent")),
             lights.get("cpu", "unknown"),
+            _lamps(history, "cpu"),
         ),
         _banner_metric(
             "Memory",
             _fmt_ratio_pct(metrics.get("memory_utilization_ratio")),
             lights.get("memory", "unknown"),
+            _lamps(history, "memory"),
+        ),
+        _banner_metric(
+            "Swap",
+            _fmt_ratio_pct(metrics.get("swap_utilization_ratio")),
+            lights.get("swap", "unknown"),
+            _lamps(history, "swap"),
         ),
         _banner_metric(
             "Disk",
             _fmt_ratio_pct(metrics.get("disk_utilization_ratio")),
             lights.get("disk", "unknown"),
+            _lamps(history, "disk"),
         ),
         _banner_metric(
             "GPU",
             _fmt_pct(metrics.get("gpu_util_percent")),
             lights.get("gpu", "unknown"),
+            _lamps(history, "gpu"),
         ),
         _banner_metric("Procs", f"{int(procs):,}" if procs is not None else "—", "unknown"),
     ]
@@ -915,7 +1032,20 @@ def _compute_light_tally(repos: list[dict[str, Any]], view: str) -> dict[str, di
     return tally
 
 
-def _render_light_tally(tally: dict[str, dict[str, int]]) -> str:
+def _compute_flicker_tally(repos: list[dict[str, Any]], view: str) -> dict[str, int]:
+    """How many repos saw each light change colour across their recent readings."""
+    flicker: dict[str, int] = {}
+    for repo in repos:
+        history = repo.get("history", {}).get(view, [])
+        for key in history[-1].get("lights", {}) if history else ():
+            if len(_seen(history, key)) > 1:
+                flicker[key] = flicker.get(key, 0) + 1
+    return flicker
+
+
+def _render_light_tally(
+    tally: dict[str, dict[str, int]], flicker: dict[str, int] | None = None
+) -> str:
     if not tally:
         return ""
     chips = []
@@ -929,6 +1059,9 @@ def _render_light_tally(tally: dict[str, dict[str, int]]) -> str:
                 parts.append(f'<strong style="color:{c}">{n}</strong>')
         if not parts:
             continue
+        changing = (flicker or {}).get(light_key)
+        if changing:
+            parts.append(f'<span title="repos where this light changed colour">⇄{changing}</span>')
         chips.append(
             f'<span style="padding:3px 8px;border:1px solid var(--border);border-radius:999px;'
             f'font-size:0.72rem;color:var(--muted);background:var(--surface);white-space:nowrap">'
@@ -1041,7 +1174,6 @@ def _render_system_row(
     st = repo["stoplight_system"]
     lights = st.get("lights", {})
     metrics = st.get("metrics", {})
-    overall = st.get("overall_light", "unknown")
 
     cpu = metrics.get("cpu_percent")
     load_ratio = metrics.get("loadavg_ratio")
@@ -1072,8 +1204,9 @@ def _render_system_row(
     _swap_t = DEFAULT_THRESHOLDS["swap_utilization_ratio"]
     _gpu_t = DEFAULT_THRESHOLDS["gpu_util_percent"]
     _gpu_mem_t = DEFAULT_THRESHOLDS["gpu_mem_utilization_ratio"]
-    _sz_t = DEFAULT_THRESHOLDS["repo_size_bytes"]
-    _art_t = DEFAULT_THRESHOLDS["artefact_size_bytes"]
+    own = thresholds_for(repo.get("limits", {}), "system")
+    _sz_t = own["repo_size_bytes"]
+    _art_t = own["artefact_size_bytes"]
 
     def _size_row(label: str, val: float | None, light: str = "unknown") -> str:
         bar = _gauge(val, max_repo_bytes, light, label=_fmt_bytes(val), **_sz_t)
@@ -1148,7 +1281,7 @@ def _render_system_row(
     return (
         f"<tr>"
         f"<td>{_name_cell(repo)}</td>"
-        f"<td>{_dot(overall)}{_badge(overall)}</td>"
+        f"<td>{_status_cell(repo, 'system')}</td>"
         f"<td>{cpu_cell}</td>"
         f"<td>{mem_cell}</td>"
         f"<td>{gpu_cell}</td>"
@@ -1189,7 +1322,7 @@ def _no_run_cell(repo: dict[str, Any], colspan: int) -> str:
     )
 
 
-def _schedule_cell(repo: dict[str, Any], next_run_ts: float) -> str:
+def _schedule_cell(repo: dict[str, Any], next_run_ts: float, view: str = "system") -> str:
     """Render last-run and next-run schedule info for a repo."""
     now = time.time()
     last_ts = repo.get("last_run_ts")
@@ -1204,7 +1337,14 @@ def _schedule_cell(repo: dict[str, Any], next_run_ts: float) -> str:
     next_str = (
         f'<div style="font-size:0.72rem;color:var(--text);margin-top:3px">\u23f0 {next_rel}</div>'
     )
-    return last_str + next_str
+    disabled = "disabled" if _RUN_STATE["running"] else ""
+    query = urlencode({"repo": repo["name"], "view": view})
+    update = (
+        f'<form method="POST" action="/api/run-repo?{query.replace("&", "&amp;")}" '
+        f'style="margin-top:4px"><button type="submit" {disabled} '
+        f'style="font-size:0.7rem;cursor:pointer">Update</button></form>'
+    )
+    return last_str + next_str + update
 
 
 def _fmt_signed_bytes(v: float | None) -> str | None:
@@ -1221,7 +1361,6 @@ def _render_delta_row(repo: dict[str, Any], next_run_ts: float = 0.0) -> str:
     st = repo["stoplight_delta"]
     lights = st.get("lights", {})
     metrics = st.get("metrics", {})
-    overall = st.get("overall_light", "unknown")
     pair_count = repo["delta_summary"].get("pair_count", 0)
 
     cpu = metrics.get("avg_delta_cpu_percent")
@@ -1238,7 +1377,7 @@ def _render_delta_row(repo: dict[str, Any], next_run_ts: float = 0.0) -> str:
     def _clamp(v: float | None) -> float | None:
         return max(0.0, v) if v is not None else None
 
-    _dt = DELTA_THRESHOLDS
+    _dt = thresholds_for(repo.get("limits", {}), "delta")
 
     def _delta_sub(
         label: str, v: float | None, max_v: float, light_key: str, thresh_key: str
@@ -1284,14 +1423,14 @@ def _render_delta_row(repo: dict[str, Any], next_run_ts: float = 0.0) -> str:
     return (
         f"<tr>"
         f"<td>{_name_cell(repo)}</td>"
-        f"<td>{_dot(overall)}{_badge(overall)}</td>"
+        f"<td>{_status_cell(repo, 'delta')}</td>"
         f"<td>{cpu_gauge}</td>"
         f"<td>{mem_gauge}</td>"
         f"<td>{gpu_gauge}</td>"
         f"<td>{disk_cell}</td>"
         f"<td>{net_cell}</td>"
         f'<td style="color:var(--muted);font-size:0.75rem">{pair_count} pairs</td>'
-        f"<td>{_schedule_cell(repo, next_run_ts)}</td>"
+        f"<td>{_schedule_cell(repo, next_run_ts, 'delta')}</td>"
         f"</tr>"
     )
 
@@ -1305,6 +1444,12 @@ def _fmt_runtime(s: float | None) -> str:
     return f"{m}m {rem}s"
 
 
+def _only_run_failed(stoplight: dict[str, Any]) -> bool:
+    """True when a failed run is the only thing red, so nothing needs throttling."""
+    red = [key for key, light in stoplight.get("lights", {}).items() if light == "red"]
+    return red == ["run_failures"]
+
+
 def _render_process_row(repo: dict[str, Any], next_run_ts: float = 0.0) -> str:
     if not repo["has_process"]:
         return _no_run_cell(repo, colspan=9)
@@ -1312,7 +1457,6 @@ def _render_process_row(repo: dict[str, Any], next_run_ts: float = 0.0) -> str:
     st = repo["stoplight_process"]
     lights = st.get("lights", {})
     metrics = st.get("metrics", {})
-    overall = st.get("overall_light", "unknown")
     rs = repo["run_summary"]
     qualifying = rs.get("qualifying_run_count", 0)
 
@@ -1338,7 +1482,7 @@ def _render_process_row(repo: dict[str, Any], next_run_ts: float = 0.0) -> str:
         else ""
     )
 
-    _pt = PROCESS_THRESHOLDS
+    _pt = thresholds_for(repo.get("limits", {}), "process")
     rt_gauge = (
         _gauge(
             avg_runtime,
@@ -1416,7 +1560,7 @@ def _render_process_row(repo: dict[str, Any], next_run_ts: float = 0.0) -> str:
     return (
         f"<tr>"
         f"<td>{_name_cell(repo)}</td>"
-        f"<td>{_dot(overall)}{_badge(overall)}</td>"
+        f"<td>{_status_cell(repo, 'process')}</td>"
         f"<td>{_gauge(avg_cpu, 100, lights.get('proc_avg_cpu', 'unknown'), **_pt['proc_avg_cpu_percent'])}</td>"
         f"<td>{_gauge(peak_cpu, 100, lights.get('proc_peak_cpu', 'unknown'), **_pt['proc_peak_cpu_percent'])}</td>"
         f"<td>{_gauge(avg_rss, 4e9, lights.get('proc_avg_rss', 'unknown'), label=_fmt_bytes(avg_rss), **_pt['proc_avg_memory_rss_bytes'])}</td>"
@@ -1426,7 +1570,7 @@ def _render_process_row(repo: dict[str, Any], next_run_ts: float = 0.0) -> str:
         f'<td style="color:var(--muted);font-size:0.75rem">{qualifying} runs'
         f"{last_run_suffix}"
         f"</td>"
-        f"<td>{_schedule_cell(repo, next_run_ts)}</td>"
+        f"<td>{_schedule_cell(repo, next_run_ts, 'process')}</td>"
         f"</tr>"
     )
 
@@ -1733,10 +1877,15 @@ def _render_dashboard(
         "red": "Throttle — Overloaded",
         "unknown": "Awaiting Data",
     }.get(portfolio_light, "Awaiting Data")
+    red = [r[stoplight_key] for r in repos if r[stoplight_key].get("overall_light") == "red"]
+    if red and all(_only_run_failed(stoplight) for stoplight in red):
+        portfolio_label = "Failing — A Profiled Run Failed"
     host_banner = _render_host_banner(host)
     agent_utilization_banner = _render_agent_utilization_banner(agent_utilization)
     fedora_debug_banner = _render_fedora_debug_banner(fedora_debug)
-    tally_html = _render_light_tally(_compute_light_tally(repos, view))
+    tally_html = _render_light_tally(
+        _compute_light_tally(repos, view), _compute_flicker_tally(repos, view)
+    )
     loc_html = _render_loc_aggregate(repos)
     live_panel = _LIVE_PANEL_HTML
 
@@ -1823,6 +1972,11 @@ def _render_dashboard(
   td{{padding:9px 14px;border-bottom:1px solid var(--border);vertical-align:middle}}
   tr:last-child td{{border-bottom:none}}
   tr:hover td{{background:var(--bg)}}
+  .table-scroll{{max-width:100%;overflow-x:auto;overscroll-behavior-inline:contain}}
+  @media (max-width:600px){{
+    body{{padding:12px}}
+    th,td{{padding:7px 8px}}
+  }}
   .foot{{color:var(--muted);font-size:0.7rem;text-align:right;margin-top:10px}}
   a{{color:var(--accent)}}
   code{{background:var(--bg);padding:1px 4px;border-radius:3px;font-size:0.75rem}}
@@ -1862,6 +2016,7 @@ def _render_dashboard(
 {live_panel}
 {loc_html}
 {tally_html}
+<div class="table-scroll" role="region" aria-label="Repository metrics" tabindex="0">
 <table>
 <thead>
 <tr>
@@ -1872,6 +2027,7 @@ def _render_dashboard(
 {rows_html}
 </tbody>
 </table>
+</div>
 <div class="foot">Updated {now} &middot; :{port}</div>
 </body>
 </html>"""
@@ -1903,6 +2059,7 @@ def _build_api_payload(
             "has_data": host["has_data"],
             "summary": host["summary"],
             "stoplight": host["stoplight_host"],
+            "history": _history_summary(host.get("history", [])),
         },
         "agent_utilization_light": agent_utilization.get("overall_light", "unknown"),
         "agent_utilization": {
@@ -1926,6 +2083,11 @@ def _build_api_payload(
                 "stoplight_system": r["stoplight_system"],
                 "stoplight_delta": r["stoplight_delta"],
                 "stoplight_process": r["stoplight_process"],
+                "history": {
+                    view: _history_summary(history)
+                    for view, history in r.get("history", {}).items()
+                },
+                "limits": r.get("limits", {}),
                 "backlog_open": r["backlog_open"],
                 "backlog": r["backlog"],
             }
@@ -2092,6 +2254,17 @@ class _Handler(BaseHTTPRequestHandler):
             # Redirect back to dashboard (303 See Other so browser does a GET)
             self.send_response(303)
             self.send_header("Location", f"/?view={view}")
+            self.end_headers()
+        elif parsed.path == "/api/run-repo":
+            root = self.__class__.tachometer_root
+            name = qs.get("repo", [""])[0]
+            known = {"tachometer", *(r.get("name") for r in _load_downstream_repos(root))}
+            if name not in known:
+                self._send("Unknown repo", "text/plain", 404)
+                return
+            _start_snapshot_run(root, name)
+            self.send_response(303)
+            self.send_header("Location", f"/?{urlencode({'view': view})}")
             self.end_headers()
         elif parsed.path in ("/latency/probe", "/latency/startup"):
             from . import latency_page

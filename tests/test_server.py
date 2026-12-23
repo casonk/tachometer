@@ -567,3 +567,52 @@ def test_same_origin_falls_back_to_fetch_metadata_behind_no_referrer():
     # A real foreign Origin is refused even if fetch metadata claims otherwise.
     forged = {"Host": "h", "Origin": "https://evil.example", "Sec-Fetch-Site": "same-origin"}
     assert _same_origin_request(forged) is False
+
+
+@pytest.mark.unit
+def test_lamps_light_every_colour_seen_in_recent_readings():
+    from tachometer.server import _lamps
+
+    def reading(light):
+        return {"overall_light": light, "lights": {"proc_runtime": light}}
+
+    html = _lamps([reading("yellow"), reading("green")])
+
+    assert html.count('data-lit="1"') == 2
+    assert html.count('data-lit="0"') == 1
+    assert "Changing:" in html
+    assert _lamps([]) == ""
+
+
+@pytest.mark.unit
+def test_light_history_evaluates_each_run_on_its_own(tmp_path: Path):
+    from tachometer.server import _light_history
+
+    profile = tmp_path / "profile.json"
+    runs = [
+        {"proc_avg_cpu_percent": 1.0, "runtime_seconds": seconds, "returncode": 0}
+        for seconds in (10.0, 200.0)
+    ]
+    profile.write_text(json.dumps({"samples": [], "runs": runs}), encoding="utf-8")
+
+    history = _light_history(profile, "process")
+
+    assert [r["lights"]["proc_runtime"] for r in history] == ["green", "yellow"]
+
+
+@pytest.mark.unit
+def test_history_summary_counts_colours_and_reports_the_latest():
+    from tachometer.server import _history_summary
+
+    history = [
+        {"overall_light": light, "lights": {"swap": light}}
+        for light in ("yellow", "yellow", "green")
+    ]
+
+    summary = _history_summary(history)
+
+    assert summary["readings"] == 3
+    assert summary["latest"] == "green"
+    assert summary["counts"] == {"green": 1, "yellow": 2, "red": 0, "unknown": 0}
+    assert summary["lights"]["swap"] == {"latest": "green", "counts": summary["counts"]}
+    assert _history_summary([])["latest"] == "unknown"

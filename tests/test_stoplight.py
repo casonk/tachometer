@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from tachometer.stoplight import evaluate_process
+from tachometer.stoplight import evaluate_process, evaluate_repo
 
 
 @pytest.mark.unit
@@ -40,3 +40,16 @@ def test_evaluate_process_active_run_failures_are_red() -> None:
 
     assert result["lights"]["run_failures"] == "red"
     assert result["overall_light"] == "red"
+
+
+def test_evaluate_repo_ignores_machine_wide_pressure():
+    result = evaluate_repo(
+        {
+            "avg_swap_used_bytes": 90,
+            "latest_swap_total_bytes": 100,
+            "latest_repo_size_bytes": 1000,
+        }
+    )
+    assert result["overall_light"] == "green"
+    assert set(result["lights"]) == {"repo_size", "artefact_size"}
+    assert evaluate_repo({})["overall_light"] == "unknown"
