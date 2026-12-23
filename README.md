@@ -155,6 +155,9 @@ hard the machine may run (`src/tachometer/limiters.py`, Linux, no root needed):
   performance preference, turbo and `intel_pstate` max performance percentage;
 - the active power profile from tuned or power-profiles-daemon.
 
+Under its heading `/thermal` also names the board and BIOS version and date (from `/sys/class/dmi/id`,
+Linux only).
+
 `/thermal` shows them in a "Rev limiters" table (green when a cap is set, amber
 when one is biting) and charts GPU power draw against the cap; `/api/thermal`
 returns them under `status.limiters`.

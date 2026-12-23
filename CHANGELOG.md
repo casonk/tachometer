@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `/thermal` names the board and the BIOS version and date (`/api/thermal` returns them as `firmware`), so an outdated BIOS stays in view.
 - Every snapshot and profiled run appends its stoplight results, values and the limits in force to `.tachometer/stoplight-history.jsonl` (host readings included, `view` = `host`). The file is never pruned, so a later tool can tune limits from it.
 - Each repo has its own limits, set once from its history (`.tachometer/limits.json`): yellow above the 75th percentile of its successful readings, red well past anything seen. They are set on the next snapshot or run once a metric has 5 readings, then stay fixed; `tachometer limits --manifest … --reset` sets them again. `/api/status` lists them as `limits`.
 - Stoplights have three lamps. Every colour seen in the last 5 readings is lit and the latest one is ringed, so a light that moves between green and yellow shows both. Rows and host chips have them, the **Lights** bar counts how many repos changed colour per metric (⇄), and the host banner gains a **Swap** chip. `/api/status` carries the same as `history` on the host and on each repo view: the latest colour and the count of each colour, overall and per light.
