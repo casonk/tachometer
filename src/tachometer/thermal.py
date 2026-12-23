@@ -733,7 +733,7 @@ def _env_numbers(path: Path) -> dict[str, float]:
 
 def _ecu_path() -> Path:
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return Path(os.environ.get(ECU_CONFIG_ENV) or config_home / "central-ecu" / "config.toml")
+    return Path(os.environ.get(ECU_CONFIG_ENV) or config_home / "tachometer" / "ecu.toml")
 
 
 def _upscale_path(tachometer_root: Path) -> Path:
