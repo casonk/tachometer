@@ -206,7 +206,7 @@ _PAGE = """<!doctype html>
 *{box-sizing:border-box}
 body{margin:0;padding:20px 16px 40px;background:var(--bg);color:var(--text);
  font-family:var(--font,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);font-size:var(--font-size,14px)}
-main{max-width:1000px;margin:0 auto}
+main{max-width:70rem;margin:0 auto}
 h1{font-size:1.25rem;margin:0 0 2px}h2{font-size:.95rem;margin:18px 0 6px}
 .sub{color:var(--muted);font-size:.78rem}
 .top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px}

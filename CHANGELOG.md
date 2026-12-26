@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+
+- Web pages use the portfolio's one content width (70rem), so pages line up with each other on desktop.
 - `/thermal` names the board and the BIOS version and date (`/api/thermal` returns them as `firmware`), so an outdated BIOS stays in view.
 - Every snapshot and profiled run appends its stoplight results, values and the limits in force to `.tachometer/stoplight-history.jsonl` (host readings included, `view` = `host`). The file is never pruned, so a later tool can tune limits from it.
 - Each repo has its own limits, set once from its history (`.tachometer/limits.json`): yellow above the 75th percentile of its successful readings, red well past anything seen. They are set on the next snapshot or run once a metric has 5 readings, then stay fixed; `tachometer limits --manifest … --reset` sets them again. `/api/status` lists them as `limits`.
