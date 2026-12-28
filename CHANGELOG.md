@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Web pages are wider on desktop: the portfolio content width is now 90rem (was 70rem).
 - Web pages use the portfolio's one content width (70rem), so pages line up with each other on desktop.
 - `/thermal` names the board and the BIOS version and date (`/api/thermal` returns them as `firmware`), so an outdated BIOS stays in view.
 - Every snapshot and profiled run appends its stoplight results, values and the limits in force to `.tachometer/stoplight-history.jsonl` (host readings included, `view` = `host`). The file is never pruned, so a later tool can tune limits from it.
